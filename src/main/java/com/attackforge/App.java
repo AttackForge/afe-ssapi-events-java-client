@@ -320,19 +320,17 @@ public class App {
             notification(event, params);
 
             /* Stored only once the event is handled, so that an event whose handling fails is replayed */
-            if (timestamp != null) {
+            if (timestamp != null && timestamp.length() == 24) {
                 handledTimestamp = timestamp;
                 storeReplayTimestamp(timestamp);
+            }
+            else if (timestamp != null) {
+                System.out.format("Timestamp not stored, unexpected format: %s%n", timestamp);
             }
         }
     }
 
     private static void storeReplayTimestamp(String timestamp) {
-        if (timestamp.length() != 24) {
-            System.out.format("Timestamp not stored, unexpected format: %s%n", timestamp);
-            return;
-        }
-
         try (BufferedWriter writer = new BufferedWriter(new FileWriter(".replay_timestamp"))) {
             writer.write(timestamp, 0, 24);
         }
