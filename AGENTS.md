@@ -8,15 +8,27 @@ This repository is public: never commit API keys, tenant hostnames or event data
 
 ```sh
 mvn clean compile assembly:single
+mvn test
 HOSTNAME="<tenant host>" EVENTS="vulnerability-created,vulnerability-updated" X_SSAPI_KEY="<key>" java -jar target/afe-ssapi-events-java-client-1.0.0-jar-with-dependencies.jar
 ```
 
 Needs Maven and JDK 21 or later. With only a JRE, the build fails with `release version 21 not
-supported`. There are no tests and no linter.
+supported`. There is no linter.
 
 The client always connects with `wss://`. To run it against a local mock, import the mock's
 certificate into a trust store with `keytool` and pass it with `-Djavax.net.ssl.trustStore` and
 `-Djavax.net.ssl.trustStorePassword`, before `-jar`.
+
+## Tests
+
+`mvn test` takes about 45 seconds, since some tests wait out the 31 second heartbeat timeout. Each test
+in `AppTest` runs the client as a separate process against its own `MockServer`, over TLS with a
+certificate made for the run.
+
+The client under test is a copy of `App.java`, compiled with `TestHandler` called at the start of
+`notification()`. Integration code there is skipped, so the tests never send mock events to a real
+system. The copy is made by matching the declaration of `notification()`: when changing it, change
+`NOTIFICATION` in `TestClient` too.
 
 ## Configuration
 
@@ -33,7 +45,7 @@ All configuration is through environment variables:
 ## How it works
 
 The logic is in `App.java`; the other classes hold message data, and `PendingRequest` is unused. The
-connection uses `java.net.http.WebSocket` from the JDK, and `org.json` is the only dependency. The
+connection uses `java.net.http.WebSocket` from the JDK, and `org.json` is the client's only dependency. The
 client speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
 
 - **Subscribe:** once connected, the client sends a `subscribe` request with `events` and `from`. If
@@ -65,7 +77,7 @@ client speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   coordinated with the existing sends.
 - The client verifies the server's certificate. The commented-out block in `connect()` that uses
   `getVeryTrustingSSLContext()` is an opt-in for customers: keep it commented out.
-- Avoid adding dependencies.
+- Avoid adding dependencies. Those the tests need have `test` scope, which keeps them out of the JAR.
 - `.replay_timestamp` is runtime state and is not git-ignored. Do not commit it. Deleting it changes
   where replay starts.
 - The version in `pom.xml` is part of the JAR's file name, which `README.md` and this file repeat.
