@@ -242,25 +242,20 @@ public class App {
     }
 
     private static void processCompleteTextMessage(WebSocket webSocket, CompletableFuture<Void> closed, StringBuilder text) {
+        String event = null;
+        JSONObject params = null;
+        String timestamp = null;
+
         try {
             JSONObject payload = new JSONObject(text.toString());
 
             if (payload.optString("jsonrpc").equals("2.0")) {
                 if (payload.has("method") && !payload.has("id")) {
-                    JSONObject params = payload.optJSONObject("params");
+                    event = payload.getString("method");
+                    params = payload.optJSONObject("params");
 
-                    synchronized (handlingLock) {
-                        /* The connection has ended, so the next one replays this event */
-                        if (closed.isDone()) {
-                            return;
-                        }
-
-                        notification(payload.getString("method"), params);
-
-                        /* Stored only once the event is handled, so that an event whose handling fails is replayed */
-                        if (params != null && params.has("timestamp")) {
-                            storeReplayTimestamp(params.getString("timestamp"));
-                        }
+                    if (params != null && params.has("timestamp")) {
+                        timestamp = params.getString("timestamp");
                     }
                 }
                 else if (payload.has("method") && payload.has("id")) {
@@ -299,6 +294,28 @@ public class App {
         catch (JSONException e) {
             System.out.println("error parsing message");
             System.out.println(e);
+            return;
+        }
+
+        /* Outside the try, so that a JSONException from integration code is not taken for a parsing error */
+        if (event != null) {
+            handleEvent(closed, event, params, timestamp);
+        }
+    }
+
+    private static void handleEvent(CompletableFuture<Void> closed, String event, JSONObject params, String timestamp) {
+        synchronized (handlingLock) {
+            /* The connection has ended, so the next one replays this event */
+            if (closed.isDone()) {
+                return;
+            }
+
+            notification(event, params);
+
+            /* Stored only once the event is handled, so that an event whose handling fails is replayed */
+            if (timestamp != null) {
+                storeReplayTimestamp(timestamp);
+            }
         }
     }
 
