@@ -146,6 +146,12 @@ public class App {
             }
         }
 
+        /* The error for a header that is not valid includes its value, so the key would end up in the output */
+        if (!apiKey().matches("[!-~]+")) {
+            System.out.println("Environment variable X_SSAPI_KEY is not a valid API key");
+            System.exit(1);
+        }
+
         if (eventTypes().isEmpty()) {
             System.out.println("Environment variable EVENTS has no event types");
             System.exit(1);
@@ -155,6 +161,11 @@ public class App {
             System.out.format("Environment variable FROM is not a valid ISO 8601 timestamp: %s%n", startFrom());
             System.exit(1);
         }
+    }
+
+    /* A key read from a file can end with a line break */
+    private static String apiKey() {
+        return System.getenv("X_SSAPI_KEY").trim();
     }
 
     private static List<String> eventTypes() {
@@ -197,7 +208,7 @@ public class App {
             //        .build()
             //        .newWebSocketBuilder()
             //        .connectTimeout(Duration.ofMillis(CONNECT_TIMEOUT))
-            //        .header("X-SSAPI-KEY", System.getenv("X_SSAPI_KEY"))
+            //        .header("X-SSAPI-KEY", apiKey())
             //        .buildAsync(new URI(String.format("wss://%s:%s/api/ss/events", System.getenv("HOSTNAME"), port)), connection)
             //        .get();
 
@@ -205,7 +216,7 @@ public class App {
             HttpClient.newHttpClient()
                     .newWebSocketBuilder()
                     .connectTimeout(Duration.ofMillis(CONNECT_TIMEOUT))
-                    .header("X-SSAPI-KEY", System.getenv("X_SSAPI_KEY"))
+                    .header("X-SSAPI-KEY", apiKey())
                     .buildAsync(new URI(String.format("wss://%s:%s/api/ss/events", System.getenv("HOSTNAME"), port)), connection)
                     .get();
 
