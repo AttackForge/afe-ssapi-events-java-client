@@ -591,6 +591,8 @@ public class App {
 
         /* The answer waits behind the events that the server sent before it, which can take longer than the timeout */
         /* on a slow link. Heartbeats do not count, or a request that the server never answers would go unnoticed. */
+        /* While events keep arriving, it does until RECONNECT_INTERVAL has passed: a limit on the whole wait */
+        /* would drop a connection that is only slow, and the replay would start over each time. */
         private synchronized void checkSubscription(String requestId, long sentAt) {
             PendingRequest pendingRequest = pendingRequests.get(requestId);
 
