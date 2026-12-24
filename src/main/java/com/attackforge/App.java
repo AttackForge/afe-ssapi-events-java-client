@@ -20,7 +20,8 @@ import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 
 public class App {
-    private static Timer timer = new Timer();
+    /* A daemon, so that the process ends if the main thread does */
+    private static Timer timer = new Timer(true);
     private static TimerTask heartbeatTimerTask = null;
     private static final String startTimestamp = ZonedDateTime.now().format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
     private static final Object handlingLock = new Object();
