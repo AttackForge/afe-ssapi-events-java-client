@@ -24,6 +24,7 @@ public class App {
     private static Timer timer = new Timer(true);
     private static TimerTask heartbeatTimerTask = null;
     private static final String startTimestamp = ZonedDateTime.now().format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+    private static String handledTimestamp = null;
     private static final Object handlingLock = new Object();
     private static Map<String, CompletableFuture<JsonRpcResponse>> pendingRequests = new HashMap<>();
 
@@ -219,6 +220,11 @@ public class App {
     }
 
     private static String loadReplayTimestamp() {
+        /* The file is only needed after a restart, and may not be writable */
+        if (handledTimestamp != null) {
+            return handledTimestamp;
+        }
+
         String timestamp = startTimestamp;
 
         try (BufferedReader reader = new BufferedReader(new FileReader(".replay_timestamp"))) {
@@ -315,6 +321,7 @@ public class App {
 
             /* Stored only once the event is handled, so that an event whose handling fails is replayed */
             if (timestamp != null) {
+                handledTimestamp = timestamp;
                 storeReplayTimestamp(timestamp);
             }
         }
