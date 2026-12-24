@@ -512,6 +512,37 @@ class AppTest {
     }
 
     @Test
+    void waitsForAnAnswerBehindAnEventThatArrivesSlowly() throws Exception {
+        store(SECOND + " " + CREATED, THIRD + " " + UPDATED);
+        Subscription accepted = accept(startClient(Map.of(), Map.of("SUBSCRIBE_TIMEOUT", 3000)));
+        Subscription refused = awaitSubscription(SOON);
+        refused.refuse(-32000);
+        Subscription retried = awaitSubscription(SOON);
+        accepted.sendEventSlowly(event(FOURTH, "slow"), 6, 1000);
+        client.awaitOutput("handled vulnerability-created slow", SOON);
+        retried.accept();
+
+        server.assertNoSubscription(4000, client);
+        assertTrue(retried.isOnConnectionOf(refused), "the client connected again");
+        assertEquals(2, client.count("Subscribed to the following events"));
+        assertEquals(0, client.count("timed out"));
+    }
+
+    @Test
+    void reconnectsWhenOnlyHeartbeatsArriveInsteadOfAnAnswer() throws Exception {
+        Subscription first = startClient(ONE_TYPE, Map.of("SUBSCRIBE_TIMEOUT", 3000));
+
+        for (int i = 0; i < 5; i++) {
+            first.sendHeartbeat("heartbeat-" + i);
+            Thread.sleep(500);
+        }
+
+        Subscription second = awaitSubscription(SOON);
+        assertSeconds(3.9, 4.9, first.receivedAt, second.receivedAt);
+        assertEquals(1, client.count("timed out"));
+    }
+
+    @Test
     void exitsWhenTheRequestIsWrong() throws Exception {
         startClient(ONE_TYPE).refuse(-32602);
 
