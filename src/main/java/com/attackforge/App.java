@@ -1,18 +1,36 @@
 package com.attackforge;
 
-import java.io.*;
+import java.io.IOException;
 import java.net.URI;
-import java.net.URISyntaxException;
 import java.net.http.HttpClient;
 import java.net.http.WebSocket;
+import java.net.http.WebSocketHandshakeException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.DateTimeException;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
+import java.time.temporal.TemporalAccessor;
 import java.util.*;
-import java.util.concurrent.CompletionStage;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.stream.Collectors;
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -21,13 +39,76 @@ import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 
 public class App {
-    /* A daemon, so that the process ends if the main thread does */
-    private static Timer timer = new Timer(true);
-    private static TimerTask heartbeatTimerTask = null;
-    private static final String startTimestamp = ZonedDateTime.now().format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
-    private static String handledTimestamp = null;
-    private static final ReentrantLock handlingLock = new ReentrantLock();
-    private static Map<String, CompletableFuture<JsonRpcResponse>> pendingRequests = new HashMap<>();
+    /* Times are in milliseconds. The tests change these constants, so keep each one a plain number. */
+
+    /* How long before the latest event the replay starts, because one with an earlier timestamp can be */
+    /* published after it */
+    private static final int REPLAY_OVERLAP = 600000;
+
+    /* The most events to remember of each type, apart from those that a replay would include */
+    private static final int MAX_HANDLED_EVENTS = 1000;
+
+    /* How long connecting can take, the handshake included, before the client tries again */
+    private static final int CONNECT_TIMEOUT = 30000;
+
+    /* How long a subscribe request can go without an answer before the client connects again */
+    private static final int SUBSCRIBE_TIMEOUT = 30000;
+
+    /* How long a connection can go without a heartbeat, which the server sends every 30 seconds */
+    private static final int HEARTBEAT_TIMEOUT = 31000;
+
+    /* Reconnecting restores event types that the server stopped sending while access to them was lost. Subscribing */
+    /* again on the same connection would not end a replay under way, whose events would then arrive twice. */
+    private static final int RECONNECT_INTERVAL = 3600000;
+
+    /* The wait before trying again, which doubles with each failure in a row */
+    private static final int RECONNECT_DELAY = 1000;
+    private static final int MAX_RECONNECT_DELAY = 60000;
+
+    /* How long to wait after a 401, which the server also answers when it could not read the API key */
+    private static final int UNAUTHORIZED_DELAY = 300000;
+
+    /* Errors that can pass: an internal error, a server error, and no access to any event. Others mean that the */
+    /* request itself is wrong. */
+    private static final Set<Integer> TEMPORARY_ERRORS = Set.of(-32603, -32000, -32001);
+
+    private static final Path STORAGE = Path.of(".replay_timestamp");
+    private static final DateTimeFormatter TIMESTAMP =
+            DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss.SSSX").withZone(ZoneOffset.UTC);
+
+    /* The replay of each event type. One position for all types would lose events of a type that the server stops */
+    /* sending for a time. The stored copy is read only when the client starts. */
+    private static final Map<String, Replay> replays = new LinkedHashMap<>();
+
+    /* Whether .replay_timestamp holds the replay of every event type */
+    private static boolean replaysStored = false;
+
+    /* Failures of each event since it last succeeded, by its hash, with the last to fail at the end. Counted for */
+    /* each, because events of two types that both fail take turns. */
+    private static final Map<String, Failure> failures = new LinkedHashMap<>();
+
+    /* Connections in a row that failed, or ended before every subscribe request had an answer */
+    private static int failedConnections = 0;
+
+    /* Whether notification() is running */
+    private static volatile boolean handling = false;
+
+    private record Event(String method, JSONObject params) {}
+
+    /* The time is null when the event has no valid timestamp */
+    private record Failure(String type, Long time, int count) {}
+
+    private static class Replay {
+        /* Where the replay starts on the next subscribe */
+        private long from;
+
+        /* Hashes and times of the last events handled, because a replay includes events already handled */
+        private final Map<String, Long> handledEvents = new LinkedHashMap<>();
+
+        private Replay(long from) {
+            this.from = from;
+        }
+    }
 
     private static void notification(String method, JSONObject params) {
         System.out.format("method: %s%n", method);
@@ -43,86 +124,59 @@ public class App {
     }
 
     public static void main(String[] args) throws InterruptedException {
-        /* connect() returns when the connection has ended, so there is only ever one connection */
+        checkEnvironment();
+        loadReplays();
+
+        /* connect() returns when the connection has ended and its events are handled, so there is only ever one */
+        /* connection, and everything about replays is done by this thread */
         while (true) {
-            connect();
-            Thread.sleep(1000);
+            long retryAt = connect();
+            Thread.sleep(Math.max(retryAt - monotonicTime(), 0));
         }
     }
 
-    private static void connect() {
-        if (System.getenv("HOSTNAME") == null) {
-            System.out.println("Environment variable HOSTNAME is undefined");
+    private static void checkEnvironment() {
+        for (String name : List.of("HOSTNAME", "EVENTS", "X_SSAPI_KEY")) {
+            if (System.getenv(name) == null) {
+                System.out.format("Environment variable %s is undefined%n", name);
+                System.exit(1);
+            }
+        }
+
+        if (eventTypes().isEmpty()) {
+            System.out.println("Environment variable EVENTS has no event types");
             System.exit(1);
         }
 
-        if (System.getenv("EVENTS") == null) {
-            System.out.println("Environment variable EVENTS is undefined");
+        if (startFrom() != null && parseTimestamp(startFrom()) == null) {
+            System.out.format("Environment variable FROM is not a valid ISO 8601 timestamp: %s%n", startFrom());
             System.exit(1);
         }
+    }
 
-        if (System.getenv("X_SSAPI_KEY") == null) {
-            System.out.println("Environment variable X_SSAPI_KEY is undefined");
-            System.exit(1);
-        }
+    private static List<String> eventTypes() {
+        return Arrays.stream(System.getenv("EVENTS").split(","))
+                .map(String::trim)
+                .filter(type -> !type.isEmpty())
+                .toList();
+    }
 
+    /* FROM, or null when it is not set */
+    private static String startFrom() {
+        String from = System.getenv("FROM");
+
+        return from == null || from.isBlank() ? null : from.trim();
+    }
+
+    /* Returns the earliest time to connect again */
+    private static long connect() throws InterruptedException {
         String port = "443";
 
         if (System.getenv("PORT") != null) {
             port = System.getenv("PORT");
         }
 
-        String from;
-
-        /* Wait for an event still being handled on the previous connection, or it would be replayed alongside */
-        if (!handlingLock.tryLock()) {
-            System.out.println("Waiting for notification() to finish before reconnecting");
-            handlingLock.lock();
-        }
-
-        try {
-            from = loadReplayTimestamp();
-        }
-        finally {
-            handlingLock.unlock();
-        }
-
-        CompletableFuture<Void> closed = new CompletableFuture<>();
-
-        WebSocket.Listener listener = new WebSocket.Listener() {
-            private StringBuilder text = new StringBuilder();
-
-            @Override
-            public CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason) {
-                System.out.println("Connection closed");
-                closed.complete(null);
-
-                return null;
-            }
-
-            @Override
-            public void onError(WebSocket webSocket, Throwable error) {
-                System.out.println(error.getMessage());
-                closed.complete(null);
-            }
-
-            @Override
-            public CompletionStage<?> onText(WebSocket webSocket,
-                                             CharSequence message,
-                                             boolean last) {
-                text.append(message);
-
-                if (last) {
-                    processCompleteTextMessage(webSocket, closed, text);
-                    text = new StringBuilder();
-                }
-
-                webSocket.request(1);
-                return null;
-            }
-        };
-
-        WebSocket ws = null;
+        Connection connection = new Connection();
 
         try {
             System.out.print("Connecting...");
@@ -135,39 +189,77 @@ public class App {
             //    System.exit(1);
             //}
 
-            //ws = HttpClient.newBuilder()
+            //HttpClient.newBuilder()
             //        .sslContext(sc)
             //        .build()
             //        .newWebSocketBuilder()
+            //        .connectTimeout(Duration.ofMillis(CONNECT_TIMEOUT))
             //        .header("X-SSAPI-KEY", System.getenv("X_SSAPI_KEY"))
-            //        .buildAsync(new URI(String.format("wss://%s:%s/api/ss/events", System.getenv("HOSTNAME"), port)), listener)
+            //        .buildAsync(new URI(String.format("wss://%s:%s/api/ss/events", System.getenv("HOSTNAME"), port)), connection)
             //        .get();
 
             /* Comment out the following to perform full certification validation */
-            ws = HttpClient.newHttpClient()
+            HttpClient.newHttpClient()
                     .newWebSocketBuilder()
+                    .connectTimeout(Duration.ofMillis(CONNECT_TIMEOUT))
                     .header("X-SSAPI-KEY", System.getenv("X_SSAPI_KEY"))
-                    .buildAsync(new URI(String.format("wss://%s:%s/api/ss/events", System.getenv("HOSTNAME"), port)), listener)
+                    .buildAsync(new URI(String.format("wss://%s:%s/api/ss/events", System.getenv("HOSTNAME"), port)), connection)
                     .get();
 
             System.out.println("success");
-
-            heartbeat(ws, closed);
-            subscribe(ws, closed, from);
-            closed.get();
+            connection.subscribe(subscribeRequests());
         }
         catch (Exception e) {
             System.out.println("failed");
-            System.out.println(e.getMessage());
+            connection.drop();
 
-            if (ws != null) {
-                ws.abort();
+            if (e.getCause() instanceof WebSocketHandshakeException refusal) {
+                connectionRefused(connection, refusal.getResponse().statusCode());
+            }
+            else {
+                System.out.println(e.getCause() != null ? e.getCause() : e);
             }
         }
-        finally {
-            closed.complete(null);
-            cancelHeartbeat();
+
+        /* Events that arrive before every request is answered wait in the queue */
+        connection.subscribed.join();
+
+        Event event;
+
+        while ((event = connection.events.take()) != Connection.END) {
+            handleEvent(connection, event);
         }
+
+        if (connection.exitReason != null) {
+            System.out.println(connection.exitReason);
+            System.exit(1);
+        }
+
+        failedConnections = connection.answered ? 0 : failedConnections + 1;
+
+        return Math.max(connection.retryAt, connection.endedAt + retryDelay(Math.max(failedConnections, 1)));
+    }
+
+    private static void connectionRefused(Connection connection, int status) {
+        System.out.format("The server refused the connection with status %d%n", status);
+
+        if (status == 403) {
+            connection.exitReason = "Trying again does not help until the cause is fixed - exiting";
+        }
+        else if (status == 401) {
+            System.out.format("Check X_SSAPI_KEY - trying again in %d s%n", UNAUTHORIZED_DELAY / 1000);
+            connection.retryAt = monotonicTime() + UNAUTHORIZED_DELAY;
+        }
+    }
+
+    /* Doubles with each failure in a row */
+    private static int retryDelay(int count) {
+        return Math.min(RECONNECT_DELAY << Math.min(count - 1, 10), MAX_RECONNECT_DELAY);
+    }
+
+    /* For waits, because a change of the clock does not affect it */
+    private static long monotonicTime() {
+        return System.nanoTime() / 1000000;
     }
 
     private static SSLContext getVeryTrustingSSLContext() {
@@ -198,225 +290,589 @@ public class App {
         }
     }
 
-    private static synchronized void cancelHeartbeat() {
-        if (heartbeatTimerTask != null) {
-            heartbeatTimerTask.cancel();
+    /* One connection to the server. Its methods run on the threads of the WebSocket and of the timer, so nothing in */
+    /* them may block. Events only go into the queue here. */
+    private static class Connection implements WebSocket.Listener {
+        /* Comes last in the queue, once the connection has ended */
+        private static final Event END = new Event(null, null);
+
+        private final BlockingQueue<Event> events = new LinkedBlockingQueue<>();
+        private final Map<String, PendingRequest> pendingRequests = new HashMap<>();
+
+        /* Completes once every subscribe request is answered, or the connection has ended */
+        private final CompletableFuture<Void> subscribed = new CompletableFuture<>();
+
+        /* A daemon, so that the process ends if the main thread does */
+        private final Timer timer = new Timer(true);
+        private TimerTask heartbeatTimeout = null;
+
+        private volatile WebSocket webSocket = null;
+        private CompletableFuture<?> lastSend = CompletableFuture.completedFuture(null);
+        private StringBuilder text = new StringBuilder();
+        private int unanswered = 0;
+        private boolean ended = false;
+
+        /* Read by the main thread once the connection has ended */
+        private volatile boolean answered = false;
+        private volatile long endedAt = 0;
+
+        /* Set when trying again does not help */
+        private volatile String exitReason = null;
+
+        /* The earliest time to connect again. Used by the main thread only, as is eventFailed. */
+        private long retryAt = Long.MIN_VALUE;
+
+        /* Set when an event failed, so that those after it wait for its replay */
+        private boolean eventFailed = false;
+
+        @Override
+        public void onOpen(WebSocket webSocket) {
+            this.webSocket = webSocket;
+            heartbeat();
+
+            schedule(RECONNECT_INTERVAL, () -> {
+                System.out.println("Reconnecting, to receive event types that access was restored to");
+                drop();
+            });
+
+            webSocket.request(1);
         }
-    }
 
-    private static synchronized void heartbeat(WebSocket webSocket, CompletableFuture<Void> closed) {
-        /* A late heartbeat on a connection that has ended must not replace the timer of the next one */
-        if (closed.isDone()) {
-            return;
-        }
+        @Override
+        public CompletionStage<?> onText(WebSocket webSocket, CharSequence message, boolean last) {
+            text.append(message);
 
-        cancelHeartbeat();
-
-        heartbeatTimerTask = new TimerTask() {
-            @Override
-            public void run() {
-                System.out.println("Heartbeat not received");
-
-                /* Do not wait for the close to be sent: the other timeouts need this thread */
-                webSocket.sendClose(WebSocket.NORMAL_CLOSURE, "")
-                        .whenComplete((result, error) -> webSocket.abort());
-
-                closed.complete(null);
+            if (last) {
+                processCompleteTextMessage(text.toString());
+                text = new StringBuilder();
             }
-        };
 
-        timer.schedule(heartbeatTimerTask, 30000 + 1000);
-    }
-
-    private static String loadReplayTimestamp() {
-        /* The file is only needed after a restart, and may not be writable */
-        if (handledTimestamp != null) {
-            return handledTimestamp;
+            webSocket.request(1);
+            return null;
         }
 
-        String timestamp = startTimestamp;
+        @Override
+        public CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason) {
+            System.out.println("Connection closed");
 
-        try (BufferedReader reader = new BufferedReader(new FileReader(".replay_timestamp"))) {
-            String input = reader.readLine();
-
-            if (input != null && input.length() == 24) {
-               timestamp = input;
-               System.out.format("Loaded replay timestamp from storage: %s%n", timestamp);
+            if (statusCode == 1008) {
+                exit(String.format("The server closed the connection: %s%n"
+                        + "Trying again does not help until the cause is fixed - exiting", reason));
             }
-            else {
-               System.out.println("Invalid timestamp stored in \".replay_timestamp\"");
+
+            end();
+            return null;
+        }
+
+        @Override
+        public void onError(WebSocket webSocket, Throwable error) {
+            System.out.println(error);
+            drop();
+        }
+
+        /* Ends the connection without waiting for the server */
+        private void drop() {
+            if (webSocket != null) {
+                webSocket.abort();
             }
-        }
-        catch (IOException e) {
-            if (System.getenv("FROM") != null) {
-                timestamp = System.getenv("FROM");
-                System.out.format("Loaded replay timestamp from environment: %s%n", timestamp);
-            }
+
+            end();
         }
 
-        return timestamp;
-    }
-
-    private static void processCompleteTextMessage(WebSocket webSocket, CompletableFuture<Void> closed, StringBuilder text) {
-        String event = null;
-        JSONObject params = null;
-        String timestamp = null;
-
-        try {
-            JSONObject payload = new JSONObject(text.toString());
-
-            if (payload.optString("jsonrpc").equals("2.0")) {
-                if (payload.has("method") && !payload.has("id")) {
-                    event = payload.getString("method");
-                    params = payload.optJSONObject("params");
-
-                    if (params != null && params.has("timestamp")) {
-                        timestamp = params.getString("timestamp");
-                    }
-                }
-                else if (payload.has("method") && payload.has("id")) {
-                    if (payload.getString("method").equals("heartbeat")) {
-                        JSONObject response = new JSONObject();
-                        response.put("jsonrpc", "2.0");
-                        response.put("result", ZonedDateTime.now().format(DateTimeFormatter.ISO_OFFSET_DATE_TIME));
-                        response.put("id", payload.getString("id"));
-
-                        webSocket.sendText(response.toString(), true);
-
-                        heartbeat(webSocket, closed);
-                    }
-                }
-                else if (payload.has("result") && payload.has("id")) {
-                    JsonRpcResponse response = new JsonRpcResponse();
-
-                    response.id = payload.optString("id");
-                    response.result = new JsonArrayObject(payload.optJSONObject("result"), payload.optJSONArray("result"));
-
-                    if (pendingRequests.containsKey(response.id)) {
-                        pendingRequests.get(response.id).complete(response);
-                    }
-                }
-                else if (payload.has("error") && payload.has("id")) {
-                    JsonRpcResponse response = new JsonRpcResponse();
-                    response.id = payload.optString("id");
-                    response.error = payload.optJSONObject("error");
-
-                    if (pendingRequests.containsKey(response.id)) {
-                        pendingRequests.get(response.id).complete(response);
-                    }
-                }
-            }
-        }
-        catch (JSONException e) {
-            System.out.println("error parsing message");
-            System.out.println(e);
-            return;
-        }
-
-        /* Outside the try, so that a JSONException from integration code is not taken for a parsing error */
-        if (event != null) {
-            handleEvent(closed, event, params, timestamp);
-        }
-    }
-
-    private static void handleEvent(CompletableFuture<Void> closed, String event, JSONObject params, String timestamp) {
-        handlingLock.lock();
-
-        try {
-            /* The connection has ended, so the next one replays this event */
-            if (closed.isDone()) {
+        private synchronized void end() {
+            if (ended) {
                 return;
             }
 
-            notification(event, params);
-
-            /* Stored only once the event is handled, so that an event whose handling fails is replayed */
-            if (timestamp != null && timestamp.length() == 24) {
-                handledTimestamp = timestamp;
-                storeReplayTimestamp(timestamp);
+            if (handling) {
+                System.out.println("Waiting for notification() to finish before reconnecting");
             }
-            else if (timestamp != null) {
+
+            ended = true;
+            endedAt = monotonicTime();
+            timer.cancel();
+            events.add(END);
+            subscribed.complete(null);
+        }
+
+        /* The main thread exits, once the events already received are handled */
+        private synchronized void exit(String reason) {
+            if (!ended) {
+                exitReason = reason;
+            }
+        }
+
+        private synchronized TimerTask schedule(int delay, Runnable action) {
+            TimerTask task = new TimerTask() {
+                @Override
+                public void run() {
+                    action.run();
+                }
+            };
+
+            if (!ended) {
+                timer.schedule(task, delay);
+            }
+
+            return task;
+        }
+
+        private synchronized void heartbeat() {
+            if (heartbeatTimeout != null) {
+                heartbeatTimeout.cancel();
+            }
+
+            heartbeatTimeout = schedule(HEARTBEAT_TIMEOUT, () -> {
+                System.out.println("Heartbeat not received");
+                drop();
+            });
+        }
+
+        /* One at a time, because the WebSocket refuses a message while it is still sending another */
+        private synchronized void send(JSONObject message) {
+            lastSend = lastSend.thenCompose(previous -> webSocket.sendText(message.toString(), true));
+
+            lastSend.whenComplete((result, error) -> {
+                if (error != null) {
+                    drop();
+                }
+            });
+        }
+
+        private synchronized void queueEvent(Event event) {
+            if (!ended) {
+                events.add(event);
+            }
+        }
+
+        private void processCompleteTextMessage(String message) {
+            try {
+                JSONObject payload = new JSONObject(message);
+
+                if (payload.optString("jsonrpc").equals("2.0")) {
+                    if (payload.has("method") && !payload.has("id")) {
+                        queueEvent(new Event(payload.getString("method"), payload.optJSONObject("params")));
+                    }
+                    else if (payload.has("method") && payload.has("id")) {
+                        if (payload.getString("method").equals("heartbeat")) {
+                            JSONObject response = new JSONObject();
+                            response.put("jsonrpc", "2.0");
+                            response.put("result", ZonedDateTime.now().format(DateTimeFormatter.ISO_OFFSET_DATE_TIME));
+                            response.put("id", payload.getString("id"));
+
+                            send(response);
+                            heartbeat();
+                        }
+                    }
+                    else if (payload.has("id") && (payload.has("result") || payload.has("error"))) {
+                        processAnswer(payload);
+                    }
+                }
+            }
+            catch (JSONException e) {
+                System.out.println("error parsing message");
+                System.out.println(e);
+            }
+        }
+
+        private synchronized void subscribe(List<PendingRequest> requests) {
+            /* Set first, so that an early answer is not taken for the last one */
+            unanswered = requests.size();
+            requests.forEach(this::sendSubscription);
+        }
+
+        private synchronized void sendSubscription(PendingRequest pendingRequest) {
+            String requestId = UUID.randomUUID().toString();
+
+            JSONObject params = new JSONObject();
+            params.put("events", pendingRequest.events);
+            params.put("from", pendingRequest.from);
+
+            JSONObject request = new JSONObject();
+            request.put("jsonrpc", "2.0");
+            request.put("method", "subscribe");
+            request.put("params", params);
+            request.put("id", requestId);
+
+            /* The server answers without waiting for a replay to end, so a long one does not use up this time */
+            pendingRequest.timeout = schedule(SUBSCRIBE_TIMEOUT, () -> {
+                System.out.format("Subscription request %s timed out - reconnecting%n", requestId);
+                drop();
+            });
+
+            pendingRequests.put(requestId, pendingRequest);
+            send(request);
+        }
+
+        private synchronized void processAnswer(JSONObject answer) {
+            String requestId = answer.optString("id");
+            PendingRequest pendingRequest = pendingRequests.remove(requestId);
+
+            if (pendingRequest == null || ended) {
+                return;
+            }
+
+            pendingRequest.timeout.cancel();
+
+            if (answer.has("result")) {
+                JSONArray subscribedEvents = answer.optJSONArray("result");
+
+                if (subscribedEvents == null) {
+                    exit(String.format("Subscription request %s failed with unexpected response - exiting", requestId));
+                    drop();
+                    return;
+                }
+
+                System.out.format("Subscribed to the following events: %s%n", subscribedEvents);
+            }
+            else {
+                JSONObject error = answer.optJSONObject("error", new JSONObject());
+                System.out.format("Subscription request %s failed%n", requestId);
+                System.out.println(error.toString(2));
+
+                if (!TEMPORARY_ERRORS.contains(error.optInt("code"))) {
+                    exit("The request is wrong - exiting");
+                    drop();
+                    return;
+                }
+
+                pendingRequest.refusals++;
+                int delay = retryDelay(pendingRequest.refusals);
+                System.out.format("Trying again in %d s%n", delay / 1000);
+
+                /* The connection stays open, and heartbeats keep arriving, so nothing else shows that there is no */
+                /* subscription */
+                schedule(delay, () -> sendSubscription(pendingRequest));
+            }
+
+            /* A refusal counts as an answer, so that the events of other requests do not wait for this one. The */
+            /* later answers to a refused request do not count again. */
+            if (!pendingRequest.answered) {
+                pendingRequest.answered = true;
+                unanswered--;
+            }
+
+            if (unanswered == 0) {
+                answered = true;
+                subscribed.complete(null);
+            }
+        }
+    }
+
+    /* One request for each replay position, with every event type that has it. The server accepts a request when the */
+    /* user has access to any event type, even one that is not in it, and leaves the types without access out of the */
+    /* result. So losing access to one type does not make its request fail. */
+    private static List<PendingRequest> subscribeRequests() {
+        Map<Long, List<String>> typesByPosition = new LinkedHashMap<>();
+        List<String> wanted = eventTypes();
+        Failure failing = null;
+
+        /* An event that keeps failing can depend on one of another type, so its type gets a request of its own. Not */
+        /* after one failure, which can be temporary: events that depend on the failed one would then go first. */
+        for (Failure failure : failures.values()) {
+            if (failure.count > 1 && wanted.contains(failure.type)) {
+                failing = failure;
+            }
+        }
+
+        for (Map.Entry<String, Replay> entry : replays.entrySet()) {
+            String type = entry.getKey();
+
+            if (wanted.contains(type) && (failing == null || !type.equals(failing.type))) {
+                typesByPosition.computeIfAbsent(entry.getValue().from, from -> new ArrayList<>()).add(type);
+            }
+        }
+
+        List<PendingRequest> requests = typesByPosition.entrySet().stream()
+                .map(entry -> new PendingRequest(entry.getValue(), formatTimestamp(entry.getKey())))
+                .collect(Collectors.toCollection(ArrayList::new));
+
+        if (failing != null) {
+            /* The server sends the replay of the first request by itself, and merges those of the others in the order */
+            /* of their timestamps. So each of the other requests goes first in turn, one after each failure. */
+            Collections.rotate(requests, -(failing.count - 2));
+            requests.add(new PendingRequest(List.of(failing.type), formatTimestamp(replays.get(failing.type).from)));
+        }
+
+        return requests;
+    }
+
+    private static void handleEvent(Connection connection, Event event) {
+        String method = event.method;
+        JSONObject params = event.params;
+
+        /* Read first, because the integration code can change params */
+        String timestamp = params != null ? params.optString("timestamp") : "";
+        Long time = parseTimestamp(timestamp);
+        String hash = hash(event);
+
+        /* The server sends only the event types subscribed to, which all have a replay */
+        Replay replay = replays.computeIfAbsent(method, type -> new Replay(System.currentTimeMillis()));
+        boolean first = replay.handledEvents.isEmpty();
+        long position = replay.from;
+
+        /* The server replays only events later than the replay position, so move it to before this one until it is */
+        /* handled */
+        if (time != null && time <= position) {
+            replay.from = time - 1;
+
+            /* The first event shows that the replay started too late, so others before it can still arrive. Those */
+            /* from before FROM are not wanted. */
+            if (first) {
+                Long start = parseTimestamp(startFrom());
+                long earliest = start != null ? Math.max(time - REPLAY_OVERLAP, start) : time - REPLAY_OVERLAP;
+                replay.from = Math.min(replay.from, earliest);
+            }
+
+            replaysStored = false;
+        }
+
+        /* Not stored earlier, because FROM is ignored once a position is stored */
+        if (!replaysStored) {
+            storeReplays();
+        }
+
+        /* An earlier event failed, so this one is replayed after it */
+        if (connection.eventFailed) {
+            return;
+        }
+
+        /* Without a valid timestamp, an equal event can be a new one. The server finds the events to replay by their */
+        /* timestamp, so it does not send such an event again. */
+        if (time == null || !replay.handledEvents.containsKey(hash)) {
+            try {
+                handling = true;
+
+                try {
+                    notification(method, params);
+                }
+                finally {
+                    handling = false;
+                }
+            }
+            catch (Throwable e) {
+                eventFailed(connection, method, time, hash, e);
+                return;
+            }
+
+            /* Also those of earlier events of the type. They came before this one in the replay, so they no longer */
+            /* fail, but can have another hash than when they did. */
+            failures.values().removeIf(failure -> failure.type.equals(method)
+                    && (failure.time == null || time == null || failure.time <= time));
+        }
+
+        if (time == null) {
+            if (!timestamp.isEmpty()) {
                 System.out.format("Timestamp not stored, unexpected format: %s%n", timestamp);
             }
+
+            return;
         }
-        finally {
-            handlingLock.unlock();
+
+        /* The server holds back new events until a replay ends, so this does not pass events still to be replayed. */
+        /* Never ends up further back, because the events before the position can be forgotten. Only where the first */
+        /* replay starts can move back: it is later than new events when the clock of the client is ahead. */
+        /* Not past the present time, or one event with a wrong time would lose the later ones. */
+        long newPosition = Math.max(first ? replay.from : position,
+                Math.min(time, System.currentTimeMillis()) - REPLAY_OVERLAP);
+
+        if (newPosition != replay.from) {
+            replay.from = newPosition;
+            replaysStored = false;
+        }
+
+        if (!replay.handledEvents.containsKey(hash)) {
+            rememberEvent(replay, hash, time);
+            replaysStored = false;
+        }
+
+        /* Skipping an event of a replay usually changes nothing */
+        if (!replaysStored) {
+            storeReplays();
         }
     }
 
-    private static void storeReplayTimestamp(String timestamp) {
-        try (BufferedWriter writer = new BufferedWriter(new FileWriter(".replay_timestamp"))) {
-            writer.write(timestamp, 0, 24);
+    private static void eventFailed(Connection connection, String type, Long time, String hash, Throwable error) {
+        /* Removed first, so that it goes to the end */
+        Failure previous = failures.remove(hash);
+        int count = previous != null ? previous.count + 1 : 1;
+        failures.put(hash, new Failure(type, time, count));
+
+        int delay = retryDelay(count);
+        System.out.format("error handling event - reconnecting in %d s to replay it%n", delay / 1000);
+        error.printStackTrace(System.out);
+
+        connection.eventFailed = true;
+        connection.retryAt = monotonicTime() + delay;
+        connection.drop();
+    }
+
+    /* A replayed event has the same hash, unless the user's access to its fields changed. It is then handled again. */
+    /* Comparing only the time and record could drop one of two changes in the same millisecond. */
+    private static String hash(Event event) {
+        try {
+            byte[] content = (event.method + " " + event.params).getBytes(StandardCharsets.UTF_8);
+
+            return Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(content));
+        }
+        catch (NoSuchAlgorithmException e) {
+            /* Every Java platform has SHA-256 */
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static void rememberEvent(Replay replay, String hash, long time) {
+        replay.handledEvents.put(hash, time);
+
+        /* Forgets the oldest first, but none that is still to come in a replay */
+        Iterator<Long> times = replay.handledEvents.values().iterator();
+
+        while (replay.handledEvents.size() > MAX_HANDLED_EVENTS && times.hasNext()) {
+            if (times.next() <= replay.from) {
+                times.remove();
+            }
+        }
+    }
+
+    /* Returns null when the text is not an ISO 8601 timestamp. One without a time zone is in the local time. */
+    private static Long parseTimestamp(String text) {
+        if (text == null) {
+            return null;
+        }
+
+        try {
+            /* A date alone is midnight UTC, as in the NodeJS client */
+            if (text.length() == 10) {
+                return LocalDate.parse(text).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli();
+            }
+
+            TemporalAccessor time = DateTimeFormatter.ISO_DATE_TIME
+                    .parseBest(text, ZonedDateTime::from, LocalDateTime::from);
+
+            return time instanceof ZonedDateTime zoned
+                    ? zoned.toInstant().toEpochMilli()
+                    : ((LocalDateTime) time).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
+        }
+        catch (DateTimeException | ArithmeticException e) {
+            return null;
+        }
+    }
+
+    private static String formatTimestamp(long time) {
+        return TIMESTAMP.format(Instant.ofEpochMilli(time));
+    }
+
+    private static void loadReplays() {
+        try {
+            List<String> lines = new String(Files.readAllBytes(STORAGE), StandardCharsets.UTF_8).trim().lines().toList();
+
+            if (!lines.isEmpty()) {
+                loadStoredReplays(lines);
+
+                if (replays.isEmpty()) {
+                    System.out.println("Invalid timestamp stored in \".replay_timestamp\"");
+                }
+            }
+        }
+        catch (NoSuchFileException e) {
+            /* Nothing is stored before the first event */
         }
         catch (IOException e) {
-            System.out.println(e.getMessage());
+            System.out.println(e);
+        }
+
+        replays.forEach((type, replay) ->
+                System.out.format("Loaded replay timestamp from storage: %s %s%n", formatTimestamp(replay.from), type));
+
+        /* Also a type added to EVENTS after the others were stored */
+        List<String> missing = eventTypes().stream().filter(type -> !replays.containsKey(type)).toList();
+
+        if (missing.isEmpty()) {
+            replaysStored = true;
+            return;
+        }
+
+        /* Earlier than now, because the clock of the client can be ahead of the server's */
+        long now = System.currentTimeMillis();
+        long start = now - REPLAY_OVERLAP;
+
+        if (startFrom() != null) {
+            start = Math.min(parseTimestamp(startFrom()), now);
+            System.out.format("Loaded replay timestamp from environment: %s %s%n", formatTimestamp(start), missing);
+        }
+
+        for (String type : missing) {
+            replays.put(type, new Replay(start));
         }
     }
 
-    private static void subscribe(WebSocket webSocket, CompletableFuture<Void> closed, String from) throws ExecutionException, InterruptedException {
-        List<String> events = Arrays.stream(System.getenv("EVENTS").split(",")).map(element -> element.trim()).collect(Collectors.toList());
+    /* Each line has a time and an event type, with a hash between them when it is of a handled event */
+    private static void loadStoredReplays(List<String> lines) {
+        long now = System.currentTimeMillis();
+        Long shared = parseTimestamp(lines.get(0).trim());
 
-        JSONObject params = new JSONObject();
-        params.put("events", events);
-        params.put("from", from);
+        /* Earlier versions stored one timestamp for all event types */
+        if (shared != null) {
+            eventTypes().forEach(type -> replays.put(type, new Replay(Math.min(shared, now))));
+            return;
+        }
 
-        String requestId = UUID.randomUUID().toString();
+        for (String line : lines) {
+            String[] fields = line.trim().split(" ");
+            Long time = parseTimestamp(fields[0]);
+            String type = fields[fields.length - 1];
 
-        JSONObject request = new JSONObject();
-        request.put("jsonrpc", "2.0");
-        request.put("method", "subscribe");
-        request.put("params", params);
-        request.put("id", requestId);
-
-        CompletableFuture<JsonRpcResponse> responseFuture = new CompletableFuture<>();
-        CompletableFuture<Void> timeoutFuture = new CompletableFuture<>();
-
-        TimerTask timeout = new TimerTask() {
-            @Override
-            public void run() {
-                timeoutFuture.complete(null);
+            if (time != null && fields.length == 2) {
+                replays.put(type, new Replay(time));
             }
-        };
-
-        timer.schedule(timeout, 5000);
-
-        pendingRequests.put(requestId, responseFuture);
-
-        webSocket.sendText(request.toString(), true);
-
-        CompletableFuture<?> combinedFuture = CompletableFuture.anyOf(responseFuture, timeoutFuture, closed);
-        combinedFuture.get();
-        timeout.cancel();
-
-        if (responseFuture.isDone()) {
-            JsonRpcResponse response = responseFuture.get();
-
-            if (response.result != null) {
-                if (response.result.array != null) {
-                    System.out.format("Subscribed to the following events: %s%n", response.result.array);
-                    pendingRequests.remove(requestId);
-                }
-                else {
-                    System.out.format("Subscription request %s failed with unexpected response - exiting%n", requestId);
-                    pendingRequests.remove(requestId);
-                    System.exit(1);
-                }
-            }
-            else if (response.error != null) {
-                System.out.format("Subscription request %s failed - exiting%n", requestId);
-                System.out.println(response.error.toString(2));
-
-                pendingRequests.remove(requestId);
-                System.exit(1);
+            else if (time != null && fields.length == 3 && replays.containsKey(type)) {
+                replays.get(type).handledEvents.put(fields[1], time);
             }
         }
-        else if (closed.isDone()) {
-            pendingRequests.remove(requestId);
+
+        /* A position that comes from a handled event is right, even when it is past the present time: the clock of */
+        /* the client is then behind. Moved back, events already handled would be handled again. */
+        for (Replay replay : replays.values()) {
+            if (replay.handledEvents.isEmpty()) {
+                replay.from = Math.min(replay.from, now);
+            }
         }
-        else if (timeoutFuture.isDone()) {
-            System.out.format("Subscription request %s timed out - exiting%n", requestId);
-            pendingRequests.remove(requestId);
-            System.exit(1);
+    }
+
+    /* Writes everything each time, to stay simple */
+    private static void storeReplays() {
+        List<String> lines = new ArrayList<>();
+
+        /* The positions go first, because a write that is cut short loses the end */
+        replays.forEach((type, replay) -> lines.add(formatTimestamp(replay.from) + " " + type));
+
+        /* The replay includes the events handled after the position, so a restarted client has to skip them */
+        replays.forEach((type, replay) -> replay.handledEvents.forEach((hash, time) -> {
+            if (time > replay.from) {
+                lines.add(formatTimestamp(time) + " " + hash + " " + type);
+            }
+        }));
+
+        byte[] content = String.join("\n", lines).getBytes(StandardCharsets.UTF_8);
+        replaysStored = false;
+
+        /* Not emptied first, so that a failed write leaves the stored positions as they were */
+        try (FileChannel file = FileChannel.open(STORAGE, StandardOpenOption.WRITE, StandardOpenOption.CREATE)) {
+            /* Spaces cover the rest of longer content, and are ignored when it is loaded if they cannot be cut off */
+            byte[] padded = Arrays.copyOf(content, (int) Math.max(content.length, file.size()));
+            Arrays.fill(padded, content.length, padded.length, (byte) ' ');
+            ByteBuffer buffer = ByteBuffer.wrap(padded);
+
+            while (buffer.hasRemaining()) {
+                file.write(buffer);
+            }
+
+            file.force(true);
+            file.truncate(content.length);
+            replaysStored = true;
+        }
+        catch (IOException e) {
+            System.out.println(e);
         }
     }
 }

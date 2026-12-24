@@ -103,16 +103,78 @@ Your code will replace the following section within this file:
     /* method contains the event type e.g. vulnerability-created */
     /* params contains the event body e.g. JSON object with timestamp & vulnerability details */
 
-An event counts as handled once your code returns. If the client stops or your code throws an exception
-before then, the event can be sent again after the client reconnects, so your code should cope with
-receiving the same event more than once.
+## Configuration
 
-An event is sent again for as long as your code throws an exception for it, and later events wait until
-it succeeds. Catch the errors that a retry will not fix.
+The client is configured with environment variables:
 
-The client does not reconnect while your code is still running, so code that never returns stops it.
-Set a timeout on any network call your code makes.
+| Variable | Required | Purpose |
+| --- | --- | --- |
+| `HOSTNAME` | Yes | Hostname of your tenant, without `https://`. Some environments, such as containers, already set this to the machine name, so make sure to override it. |
+| `EVENTS` | Yes | Comma-separated list of the event types to subscribe to |
+| `X_SSAPI_KEY` | Yes | Your Self-Service API key |
+| `PORT` | No | Port to connect to. Defaults to 443. |
+| `FROM` | No | ISO 8601 timestamp to receive past events from, e.g. `2026-01-31T00:00:00.000Z`. Used only for event types with no stored replay position. See [Missed events](#missed-events). |
 
-The client reconnects by itself when a connection drops. It exits with code 1 if its subscription is
-rejected or not answered within 5 seconds, also after a reconnect, so run it under something that
-restarts it.
+Keep your API key out of source control.
+
+## How events are handled
+
+  * Events are handled one at a time, in the order they arrive. After a reconnect or restart, the missed
+  events of one type can arrive before those of another, so an update can arrive before the event that created
+  the record. Throw an exception for such an update: from its second failure on, the client asks for the events
+  of another type first each time it reconnects, until the update succeeds. With several event types, it can
+  take a few more failures until the event that created the record arrives first.
+  * An event counts as handled once your code returns. Work that your code leaves to another thread is not
+  waited for.
+  * If your code throws an exception, the client reconnects and receives that event again. Later events wait
+  until it succeeds. The client waits 1 second before it reconnects, and twice as long after each further
+  failure of that event, up to 1 minute.
+  * To skip an event that cannot be handled, catch the exception.
+  * The same event can arrive more than once, for example when the client stops while handling it, or when
+  your access to some of its fields changes before it is replayed. Make sure that your code can handle an
+  event twice.
+  * The client does not limit how long your code can take. While it runs, no other event is handled, and the
+  client does not reconnect if the connection drops. Set a timeout on any network call your code makes.
+
+## Missed events
+
+The client keeps a replay position for each event type in a file named `.replay_timestamp`, in the
+directory you run it from. The position is ten minutes before the latest event handled, because events do
+not always arrive in the order of their timestamps. When the client reconnects or restarts, it receives the
+events of each type later than its position, and skips those it remembers handling.
+
+  * On the first start there is no stored position, so the client receives events from `FROM`, or from ten
+  minutes before it starts when `FROM` is not set, in case its clock is ahead of the server's. A time in
+  `FROM` without a time zone is the local time of the client.
+  * Once a position is stored for an event type, `FROM` is ignored for it. An event type that you add to
+  `EVENTS` later has none, so it starts from `FROM` or ten minutes before the client starts. To use `FROM`
+  again for every type, stop the client and delete the file.
+  * Keep the file when you move or redeploy the client. In a container, store it on a volume. If it is lost,
+  events sent while the client was stopped are missed unless you set `FROM`.
+  * Run each copy of the client from its own directory, so that they do not share the file.
+  * A file from an earlier version of the client still works.
+
+## Troubleshooting
+
+The client reconnects by itself when a connection drops, and also every hour, so that events resume after
+your access to them was removed and then restored. After a restart it can print several "Subscribed to the
+following events" lines, because event types with different replay positions are subscribed to separately.
+
+  * **The client exits with "Environment variable ...":** set or correct the variable it names.
+  * **"Subscription request ... failed" and "Trying again":** the server refused the subscription because of a
+  temporary error, or because you have no access to any event (code `-32001`). The client tries again after
+  1 second, and waits twice as long after each further failure, up to 1 minute. It receives events once your
+  access is given or restored, without a restart.
+  * **"Subscription request ... timed out":** the server did not answer within 30 seconds. The client
+  reconnects and tries again, waiting longer each time in the same way.
+  * **The client exits with "The request is wrong":** the server refused the subscription for a reason that
+  trying again does not change. Check the error printed before it, and the values of `EVENTS` and `FROM`.
+  * **The client exits with "Trying again does not help":** the server refused the connection with status 403,
+  or closed it because your API key or the AttackForge licence is no longer valid. Fix the cause, then start
+  the client again.
+  * **"Check X_SSAPI_KEY":** the server refused the connection with status 401, because the API key is wrong or
+  the server could not read it. The client tries again every 5 minutes.
+  * **The client keeps failing to connect:** it tries again after 1 second, and waits twice as long after each
+  further failure, up to 1 minute. Check `HOSTNAME`, `PORT` and your network access to the tenant.
+  * **"Waiting for notification() to finish before reconnecting":** the connection ended while your code was
+  still handling an event. The client reconnects when your code finishes.

@@ -16,10 +16,13 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLServerSocket;
@@ -33,10 +36,15 @@ import org.json.JSONObject;
 class MockServer implements AutoCloseable {
     static final String API_KEY = "test-key";
 
+    /* In place of a status, for a connection attempt that gets no answer */
+    static final String NO_ANSWER = "";
+
     private final SSLServerSocket socket;
     private final Set<Connection> connections = ConcurrentHashMap.newKeySet();
     private final BlockingQueue<Subscription> subscriptions = new LinkedBlockingQueue<>();
     private final BlockingQueue<JSONObject> responses = new LinkedBlockingQueue<>();
+    private final BlockingQueue<Long> attempts = new LinkedBlockingQueue<>();
+    private final Queue<String> refusals = new ConcurrentLinkedQueue<>();
     private volatile boolean refusing = false;
 
     MockServer(TestCertificate certificate) throws IOException {
@@ -54,6 +62,19 @@ class MockServer implements AutoCloseable {
         refusing = refuse;
     }
 
+    /* Answers the next connection attempts with these statuses, one each */
+    void refuseNext(String... statuses) {
+        refusals.addAll(List.of(statuses));
+    }
+
+    /* Returns the time of the next connection attempt, from System.nanoTime() */
+    long awaitAttempt(int seconds, TestClient client) throws InterruptedException {
+        Long attempt = attempts.poll(seconds, TimeUnit.SECONDS);
+        assertNotNull(attempt, () -> "the client did not connect within " + seconds + " seconds:\n" + client);
+
+        return attempt;
+    }
+
     Subscription awaitSubscription(int seconds, TestClient client) throws InterruptedException {
         Subscription subscription = subscriptions.poll(seconds, TimeUnit.SECONDS);
         assertNotNull(subscription, () -> "the client did not subscribe within " + seconds + " seconds:\n" + client);
@@ -68,9 +89,13 @@ class MockServer implements AutoCloseable {
         return response;
     }
 
+    void assertNoSubscription(int millis, TestClient client) throws InterruptedException {
+        assertNull(subscriptions.poll(millis, TimeUnit.MILLISECONDS), () -> "the client subscribed again:\n" + client);
+    }
+
     /* Waits long enough for a second reconnect to show up */
     void assertStaysAtOneConnection(TestClient client) throws InterruptedException {
-        assertNull(subscriptions.poll(4, TimeUnit.SECONDS), () -> "the client subscribed a second time:\n" + client);
+        assertNoSubscription(4000, client);
         assertEquals(1, connections.size(), () -> "open connections:\n" + client);
     }
 
@@ -94,28 +119,23 @@ class MockServer implements AutoCloseable {
 
     private void serve(Socket accepted) {
         try (Connection connection = new Connection(accepted)) {
-            if (!connection.acceptHandshake(refusing)) {
+            connections.add(connection);
+
+            if (!connection.acceptHandshake(attempts, refusals, refusing)) {
                 return;
             }
 
-            connections.add(connection);
+            String message;
 
-            try {
-                String message;
+            while ((message = connection.receive()) != null) {
+                JSONObject payload = new JSONObject(message);
 
-                while ((message = connection.receive()) != null) {
-                    JSONObject payload = new JSONObject(message);
-
-                    if (payload.optString("method").equals("subscribe")) {
-                        subscriptions.add(new Subscription(connection, payload));
-                    }
-                    else {
-                        responses.add(payload);
-                    }
+                if (payload.optString("method").equals("subscribe")) {
+                    subscriptions.add(new Subscription(connection, payload));
                 }
-            }
-            finally {
-                connections.remove(connection);
+                else {
+                    responses.add(payload);
+                }
             }
         }
         catch (IOException e) {
@@ -132,7 +152,7 @@ class MockServer implements AutoCloseable {
         }
     }
 
-    private static class Connection implements AutoCloseable {
+    private class Connection implements AutoCloseable {
         private static final int TEXT = 1;
         private static final int CLOSE = 8;
 
@@ -146,7 +166,7 @@ class MockServer implements AutoCloseable {
             this.output = new DataOutputStream(socket.getOutputStream());
         }
 
-        boolean acceptHandshake(boolean refusing) throws IOException {
+        boolean acceptHandshake(Queue<Long> attempts, Queue<String> refusals, boolean refusing) throws IOException {
             String request = readLine();
             Map<String, String> headers = new HashMap<>();
             String line;
@@ -156,8 +176,22 @@ class MockServer implements AutoCloseable {
                 headers.put(header[0].trim().toLowerCase(), header[1].trim());
             }
 
-            if (refusing || !request.startsWith("GET /api/ss/events ") || !API_KEY.equals(headers.get("x-ssapi-key"))) {
-                output.write("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+            attempts.add(System.nanoTime());
+            String refusal = refusing ? "503 Service Unavailable" : refusals.poll();
+
+            if (!request.startsWith("GET /api/ss/events ") || !API_KEY.equals(headers.get("x-ssapi-key"))) {
+                refusal = "400 Bad Request";
+            }
+
+            if (NO_ANSWER.equals(refusal)) {
+                /* Returns once the client gives up */
+                input.read();
+                return false;
+            }
+
+            if (refusal != null) {
+                output.write(("HTTP/1.1 " + refusal + "\r\nContent-Length: 0\r\n\r\n")
+                        .getBytes(StandardCharsets.US_ASCII));
                 return false;
             }
 
@@ -257,6 +291,7 @@ class MockServer implements AutoCloseable {
 
         @Override
         public void close() throws IOException {
+            connections.remove(this);
             socket.close();
         }
     }
@@ -265,6 +300,9 @@ class MockServer implements AutoCloseable {
     static class Subscription {
         final JSONArray events;
         final String from;
+
+        /* From System.nanoTime() */
+        final long receivedAt = System.nanoTime();
         private final Connection connection;
         private final String id;
 
@@ -291,10 +329,28 @@ class MockServer implements AutoCloseable {
                     .toString());
         }
 
+        /* Refuses the subscription */
+        void refuse(int code) {
+            answer("error", new JSONObject().put("code", code).put("message", "refused"));
+        }
+
+        boolean isOnConnectionOf(Subscription other) {
+            return connection == other.connection;
+        }
+
         void sendEvent(JSONObject params) {
+            sendEvent("vulnerability-created", params);
+        }
+
+        /* Sends an event that only its name tells apart from others */
+        void sendNamed(String name) {
+            sendEvent(new JSONObject().put("timestamp", "2024-01-02T00:00:00.000Z").put("name", name));
+        }
+
+        void sendEvent(String method, JSONObject params) {
             connection.send(new JSONObject()
                     .put("jsonrpc", "2.0")
-                    .put("method", "vulnerability-created")
+                    .put("method", method)
                     .put("params", params)
                     .toString());
         }
@@ -302,6 +358,15 @@ class MockServer implements AutoCloseable {
         /* For messages that JSONObject cannot build */
         void sendText(String message) {
             connection.send(message);
+        }
+
+        /* Closes the connection as the server does when it gives a reason */
+        void close(int code, String reason) throws IOException {
+            ByteArrayOutputStream payload = new ByteArrayOutputStream();
+            payload.write(code >> 8);
+            payload.write(code);
+            payload.writeBytes(reason.getBytes(StandardCharsets.UTF_8));
+            connection.send(Connection.CLOSE, payload.toByteArray());
         }
 
         /* Ends the connection without a close frame, as a network failure does */
