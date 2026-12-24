@@ -106,3 +106,6 @@ Your code will replace the following section within this file:
 An event counts as handled once your code returns. If the client stops or your code throws an exception
 before then, the event can be sent again after the client reconnects, so your code should cope with
 receiving the same event more than once.
+
+An event is sent again for as long as your code throws an exception for it, and later events wait until
+it succeeds. Catch the errors that a retry will not fix.
