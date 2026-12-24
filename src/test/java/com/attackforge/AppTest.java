@@ -198,7 +198,8 @@ class AppTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"2024-01-01T10:00:00+10:00", "2024-01-01T00:00:00Z", "2024-01-01"})
+    @ValueSource(strings = {"2024-01-01T10:00:00+10:00", "2024-01-01T10:00:00+1000", "2024-01-01T10:00:00+10",
+            "2024-01-01T00:00:00Z", "2024-01-01"})
     void readsFromInOtherFormats(String from) throws Exception {
         assertEquals(FIRST, startClient(Map.of("FROM", from)).from);
     }

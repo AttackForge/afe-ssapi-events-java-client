@@ -23,6 +23,8 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
+import java.time.format.ResolverStyle;
 import java.time.temporal.TemporalAccessor;
 import java.util.*;
 import java.util.concurrent.BlockingQueue;
@@ -78,6 +80,16 @@ public class App {
     private static final Path STORAGE = Path.of(".replay_timestamp");
     private static final DateTimeFormatter TIMESTAMP =
             DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss.SSSX").withZone(ZoneOffset.UTC);
+
+    /* ISO_DATE_TIME does not accept every offset that ISO 8601 allows. Lenient parsing takes this one as +10, +1000 */
+    /* and +10:00. */
+    private static final DateTimeFormatter ISO_8601 = new DateTimeFormatterBuilder()
+            .append(DateTimeFormatter.ISO_LOCAL_DATE_TIME)
+            .optionalStart()
+            .parseLenient()
+            .appendOffset("+HH", "Z")
+            .toFormatter(Locale.ROOT)
+            .withResolverStyle(ResolverStyle.STRICT);
 
     /* The replay of each event type. One position for all types would lose events of a type that the server stops */
     /* sending for a time. The stored copy is read only when the client starts. */
@@ -783,8 +795,7 @@ public class App {
                 return LocalDate.parse(text).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli();
             }
 
-            TemporalAccessor time = DateTimeFormatter.ISO_DATE_TIME
-                    .parseBest(text, ZonedDateTime::from, LocalDateTime::from);
+            TemporalAccessor time = ISO_8601.parseBest(text, ZonedDateTime::from, LocalDateTime::from);
 
             return time instanceof ZonedDateTime zoned
                     ? zoned.toInstant().toEpochMilli()
