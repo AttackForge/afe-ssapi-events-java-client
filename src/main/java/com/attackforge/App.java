@@ -22,6 +22,7 @@ import javax.net.ssl.X509TrustManager;
 public class App {
     private static Timer timer = new Timer();
     private static TimerTask heartbeatTimerTask = null;
+    private static final Object handlingLock = new Object();
     private static Map<String, CompletableFuture<JsonRpcResponse>> pendingRequests = new HashMap<>();
 
     private static void notification(String method, JSONObject params) {
@@ -65,6 +66,13 @@ public class App {
 
         if (System.getenv("PORT") != null) {
             port = System.getenv("PORT");
+        }
+
+        String from;
+
+        /* Wait for an event still being handled on the previous connection, or it would be replayed alongside */
+        synchronized (handlingLock) {
+            from = loadReplayTimestamp();
         }
 
         CompletableFuture<Void> closed = new CompletableFuture<>();
@@ -133,7 +141,7 @@ public class App {
             System.out.println("success");
 
             heartbeat(ws, closed);
-            subscribe(ws, closed);
+            subscribe(ws, closed, from);
             closed.get();
         }
         catch (Exception e) {
@@ -234,11 +242,18 @@ public class App {
                 if (payload.has("method") && !payload.has("id")) {
                     JSONObject params = payload.optJSONObject("params");
 
-                    notification(payload.getString("method"), params);
+                    synchronized (handlingLock) {
+                        /* The connection has ended, so the next one replays this event */
+                        if (closed.isDone()) {
+                            return;
+                        }
 
-                    /* Stored only once the event is handled, so that an event whose handling fails is replayed */
-                    if (params != null && params.has("timestamp")) {
-                        storeReplayTimestamp(params.getString("timestamp"));
+                        notification(payload.getString("method"), params);
+
+                        /* Stored only once the event is handled, so that an event whose handling fails is replayed */
+                        if (params != null && params.has("timestamp")) {
+                            storeReplayTimestamp(params.getString("timestamp"));
+                        }
                     }
                 }
                 else if (payload.has("method") && payload.has("id")) {
@@ -289,12 +304,12 @@ public class App {
         }
     }
 
-    private static void subscribe(WebSocket webSocket, CompletableFuture<Void> closed) throws ExecutionException, InterruptedException {
+    private static void subscribe(WebSocket webSocket, CompletableFuture<Void> closed, String from) throws ExecutionException, InterruptedException {
         List<String> events = Arrays.stream(System.getenv("EVENTS").split(",")).map(element -> element.trim()).collect(Collectors.toList());
 
         JSONObject params = new JSONObject();
         params.put("events", events);
-        params.put("from", loadReplayTimestamp());
+        params.put("from", from);
 
         String requestId = UUID.randomUUID().toString();
 
