@@ -102,3 +102,7 @@ Your code will replace the following section within this file:
     /* ENTER YOUR INTEGRATION CODE HERE */
     /* method contains the event type e.g. vulnerability-created */
     /* params contains the event body e.g. JSON object with timestamp & vulnerability details */
+
+An event counts as handled once your code returns. If the client stops or your code throws an exception
+before then, the event can be sent again after the client reconnects, so your code should cope with
+receiving the same event more than once.
