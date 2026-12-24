@@ -299,6 +299,11 @@ class MockServer implements AutoCloseable {
                     .toString());
         }
 
+        /* For messages that JSONObject cannot build */
+        void sendText(String message) {
+            connection.send(message);
+        }
+
         /* Ends the connection without a close frame, as a network failure does */
         void drop() throws IOException {
             connection.close();
