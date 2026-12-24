@@ -602,6 +602,38 @@ class AppTest {
     }
 
     @Test
+    void handlesAnEventThatTakesLongerToArriveThanTheHeartbeatTimeout() throws Exception {
+        Subscription subscription = accept(startClient(ONE_TYPE,
+                Map.of("HEARTBEAT_TIMEOUT", 4000, "EARLY_REPLY_INTERVAL", 1000)));
+        subscription.sendEventSlowly(event(SECOND, "slow"), 9, 1000);
+
+        /* Those sent while the event arrived */
+        for (int i = 0; i < 5; i++) {
+            assertTrue(server.awaitEarlyReply(1, client).has("result"));
+        }
+
+        client.awaitOutput("handled vulnerability-created slow", SOON);
+        assertEquals(0, client.count("Heartbeat not received"));
+
+        /* Nothing more arrives */
+        awaitSubscription(SOON);
+        assertEquals(1, client.count("Heartbeat not received"));
+    }
+
+    @Test
+    void keepsReplyingAfterAHeartbeat() throws Exception {
+        Subscription subscription = accept(startClient(ONE_TYPE, Map.of("EARLY_REPLY_INTERVAL", 3000)));
+        subscription.sendHeartbeat("heartbeat-1");
+        server.awaitResponse(SOON, client);
+        long answered = System.nanoTime();
+
+        /* The first can have been sent before the heartbeat */
+        server.awaitEarlyReply(SOON, client);
+        server.awaitEarlyReply(SOON, client);
+        assertSeconds(2.5, SOON, answered, System.nanoTime());
+    }
+
+    @Test
     void reconnectsOnceAfterAnOutageLongerThanTheHeartbeatTimeout() throws Exception {
         Subscription subscription = accept(startClient(ONE_TYPE, Map.of("HEARTBEAT_TIMEOUT", 6000)));
 

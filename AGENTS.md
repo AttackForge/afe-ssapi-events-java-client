@@ -67,8 +67,12 @@ JSON-RPC 2.0 over a WebSocket to `/api/ss/events`. It recovers in the same way a
   type. After each further failure, another of the other requests goes first. One failure can be temporary,
   and does not change the order.
 - **Events:** messages with a `method` and no `id` are events, and go to `notification(method, params)`.
-- **Heartbeat:** the server sends `heartbeat` requests, which the client must answer. After 31 seconds
-  without one, the client drops the connection and connects again.
+- **Heartbeat:** the server sends `heartbeat` requests, which the client must answer. After 31 seconds in
+  which nothing arrives, the client drops the connection and connects again. Any part of a message counts,
+  because a heartbeat waits behind the events that the server sent before it, and a large one can take longer
+  than that on a slow link. The server closes a connection that has not replied by the time its next heartbeat
+  is due. The client cannot see that a heartbeat is waiting, so 10 seconds after each reply it sends another
+  one that no heartbeat asked for, with a null `id`. The server takes a reply with any `id`.
 - **Reconnect:** a new connection follows 1 second after one ends. The wait doubles, up to 1 minute, with each
   connection in a row that fails, takes more than 30 seconds to open, or ends before every subscribe request
   is answered. After a `401` it is 5 minutes, because the server also sends that when it could not read the
