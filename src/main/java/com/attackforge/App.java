@@ -236,11 +236,12 @@ public class App {
                 if (payload.has("method") && !payload.has("id")) {
                     JSONObject params = payload.optJSONObject("params");
 
+                    notification(payload.getString("method"), params);
+
+                    /* Stored only once the event is handled, so that an event whose handling fails is replayed */
                     if (params != null && params.has("timestamp")) {
                         storeReplayTimestamp(params.getString("timestamp"));
                     }
-
-                    notification(payload.getString("method"), params);
                 }
                 else if (payload.has("method") && payload.has("id")) {
                     if (payload.getString("method").equals("heartbeat")) {

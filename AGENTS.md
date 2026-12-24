@@ -45,8 +45,9 @@ client speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
 - **Replay:** each event's `params.timestamp` is written to `.replay_timestamp` in the working
   directory, and is sent as `from` on the next subscribe. Only a 24-character timestamp
   (`2024-01-01T00:00:00.000Z`) is accepted when it is read back; otherwise replay starts from now. It
-  is stored before `notification()` runs, so an event whose handler fails is not guaranteed to be
-  replayed.
+  is stored after `notification()` returns, so an event whose handling is cut short is sent again on
+  the next subscribe, and a handler can see the same event more than once. Until a first timestamp
+  is stored there is nothing to replay from.
 
 ## Known problems
 
@@ -64,8 +65,9 @@ Remove an entry here when fixing it.
 - Keep the `ENTER YOUR INTEGRATION CODE HERE` comments in `notification()`. The README tells
   customers to look for them.
 - `notification()` runs on the thread that delivers WebSocket messages. Slow work in it blocks
-  heartbeat replies. An exception it throws drops the connection and reconnects, except a
-  `JSONException`, which is reported as `error parsing message`.
+  heartbeat replies. An exception it throws drops the connection and reconnects, and the event is
+  replayed. A `JSONException` is instead reported as `error parsing message`: the connection stays
+  open, and the next event's timestamp skips the failed one.
 - `WebSocket` allows only one text send at a time. Sending from integration code needs to be
   coordinated with the existing sends.
 - The client verifies the server's certificate. The commented-out block in `connect()` that uses
