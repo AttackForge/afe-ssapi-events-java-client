@@ -45,13 +45,13 @@ client speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
 - **Reconnect:** `main()` calls `connect()` in a loop. `connect()` blocks until its connection ends,
   and the next attempt follows after 1 second. The shared `timer` runs the 5 second and 31 second
   timeouts, so nothing may block its thread.
-- **Replay:** each event's `params.timestamp` is written to `.replay_timestamp` in the working
-  directory, and is sent as `from` on the next subscribe. Only a 24-character timestamp
-  (`2024-01-01T00:00:00.000Z`) is accepted when it is read back; otherwise replay starts from the
-  time the client started. It is stored after `notification()` returns, so an event whose handling
-  is cut short is sent again on the next subscribe, and a handler can see the same event more than
-  once. If the client restarts before a first timestamp is stored, events from before the restart
-  are not replayed.
+- **Replay:** once `notification()` returns, the event's `params.timestamp` is kept in memory and
+  written to `.replay_timestamp` in the working directory. It is sent as `from` on the next
+  subscribe, so an event whose handling is cut short is sent again, and a handler can see the same
+  event more than once. The file is read only until a first event is handled. Only a 24-character
+  timestamp (`2024-01-01T00:00:00.000Z`) is stored, or accepted when it is read back; with none,
+  replay starts from the time the client started. If the client restarts before a first timestamp is
+  stored, events from before the restart are not replayed.
 
 ## Conventions
 
