@@ -153,6 +153,7 @@ public class App {
             }
         }
         finally {
+            closed.complete(null);
             cancelHeartbeat();
         }
     }
@@ -192,6 +193,11 @@ public class App {
     }
 
     private static synchronized void heartbeat(WebSocket webSocket, CompletableFuture<Void> closed) {
+        /* A late heartbeat on a connection that has ended must not replace the timer of the next one */
+        if (closed.isDone()) {
+            return;
+        }
+
         cancelHeartbeat();
 
         heartbeatTimerTask = new TimerTask() {
