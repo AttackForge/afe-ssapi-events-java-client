@@ -529,6 +529,20 @@ class AppTest {
     }
 
     @Test
+    void waitsForAnAnswerBehindABacklogOfEvents() throws Exception {
+        Subscription subscription = startClient(ONE_TYPE, Map.of("SUBSCRIBE_TIMEOUT", 3000));
+
+        for (int i = 0; i < 5; i++) {
+            Thread.sleep(1000);
+            subscription.sendNamed("event-" + i);
+        }
+
+        accept(subscription);
+        client.awaitOutput("handled vulnerability-created event-4", SOON);
+        assertEquals(0, client.count("timed out"));
+    }
+
+    @Test
     void reconnectsWhenOnlyHeartbeatsArriveInsteadOfAnAnswer() throws Exception {
         Subscription first = startClient(ONE_TYPE, Map.of("SUBSCRIBE_TIMEOUT", 3000));
 
