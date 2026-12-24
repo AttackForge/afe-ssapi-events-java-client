@@ -11,6 +11,7 @@ import java.util.*;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Collectors;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -25,7 +26,7 @@ public class App {
     private static TimerTask heartbeatTimerTask = null;
     private static final String startTimestamp = ZonedDateTime.now().format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
     private static String handledTimestamp = null;
-    private static final Object handlingLock = new Object();
+    private static final ReentrantLock handlingLock = new ReentrantLock();
     private static Map<String, CompletableFuture<JsonRpcResponse>> pendingRequests = new HashMap<>();
 
     private static void notification(String method, JSONObject params) {
@@ -74,8 +75,16 @@ public class App {
         String from;
 
         /* Wait for an event still being handled on the previous connection, or it would be replayed alongside */
-        synchronized (handlingLock) {
+        if (!handlingLock.tryLock()) {
+            System.out.println("Waiting for notification() to finish before reconnecting");
+            handlingLock.lock();
+        }
+
+        try {
             from = loadReplayTimestamp();
+        }
+        finally {
+            handlingLock.unlock();
         }
 
         CompletableFuture<Void> closed = new CompletableFuture<>();
@@ -311,7 +320,9 @@ public class App {
     }
 
     private static void handleEvent(CompletableFuture<Void> closed, String event, JSONObject params, String timestamp) {
-        synchronized (handlingLock) {
+        handlingLock.lock();
+
+        try {
             /* The connection has ended, so the next one replays this event */
             if (closed.isDone()) {
                 return;
@@ -327,6 +338,9 @@ public class App {
             else if (timestamp != null) {
                 System.out.format("Timestamp not stored, unexpected format: %s%n", timestamp);
             }
+        }
+        finally {
+            handlingLock.unlock();
         }
     }
 
