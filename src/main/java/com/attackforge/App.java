@@ -102,6 +102,8 @@ public class App {
             }
         };
 
+        WebSocket ws = null;
+
         try {
             System.out.print("Connecting...");
 
@@ -113,7 +115,7 @@ public class App {
             //    System.exit(1);
             //}
 
-            //WebSocket ws = HttpClient.newBuilder()
+            //ws = HttpClient.newBuilder()
             //        .sslContext(sc)
             //        .build()
             //        .newWebSocketBuilder()
@@ -122,7 +124,7 @@ public class App {
             //        .get();
 
             /* Comment out the following to perform full certification validation */
-            WebSocket ws = HttpClient.newHttpClient()
+            ws = HttpClient.newHttpClient()
                     .newWebSocketBuilder()
                     .header("X-SSAPI-KEY", System.getenv("X_SSAPI_KEY"))
                     .buildAsync(new URI(String.format("wss://%s:%s/api/ss/events", System.getenv("HOSTNAME"), port)), listener)
@@ -137,6 +139,10 @@ public class App {
         catch (Exception e) {
             System.out.println("failed");
             System.out.println(e.getMessage());
+
+            if (ws != null) {
+                ws.abort();
+            }
         }
         finally {
             cancelHeartbeat();
@@ -327,13 +333,13 @@ public class App {
                     pendingRequests.remove(requestId);
                 }
                 else {
-                    System.out.format("Subscription request %s failed with unexpected response - exiting%n");
+                    System.out.format("Subscription request %s failed with unexpected response - exiting%n", requestId);
                     pendingRequests.remove(requestId);
                     System.exit(1);
                 }
             }
             else if (response.error != null) {
-                System.out.format("Subscription request %s failed - exiting%n");
+                System.out.format("Subscription request %s failed - exiting%n", requestId);
                 System.out.println(response.error.toString(2));
 
                 pendingRequests.remove(requestId);
