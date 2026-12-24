@@ -6,7 +6,7 @@
 
     <groupId>com.attackforge</groupId>
     <artifactId>afe-ssapi-events-java-client</artifactId>
-    <version>1.0.0</version>
+    <version>2.0.0</version>
     <packaging>jar</packaging>
 
     <name>Archetype - afe-ssapi-events-java-client</name>

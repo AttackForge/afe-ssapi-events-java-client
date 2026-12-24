@@ -1,12 +1,15 @@
 # AttackForge Enterprise Self-Service Events API
-## Java Client v1.0.0
+## Java Client v2.0.0
 
   * [Git](https://github.com/AttackForge/afe-ssapi-events-java-client.git)
   * [Support](https://support.attackforge.com/app/automations-and-integrations/self-service-events-api)
 
 ## Overview
 
-This document will help you to get started with using the Self-Service Events API and a Java client.
+This is a reference Java client for the Self-Service Events API. It connects to your AttackForge
+Enterprise tenant over a secure WebSocket, subscribes to the events you choose, and passes each one to a
+method where you add your own integration code. It reconnects when the connection drops, and receives
+the events it missed.
 
 You can use the Self-Service Events API to:
 
@@ -35,13 +38,12 @@ In order to access the Self-Service Events API, you must meet the following cond
   * You must have a valid Self-Service API key;
   * You must be provided with access to Events by the Administrators;
   * You must have OpenJDK 21 or later installed (the JDK, not only the JRE);
-  * You must have Maven installed; and
-  * You must have Network access to your AttackForge Enterprise tenant.
+  * You must have Maven installed;
+  * You must have network access to your AttackForge Enterprise tenant.
 
 Your key is static and does not expire. You can request a new key at any time within the application.
 
-All requests to the Events API must be made over HTTPS. Calls made over plain HTTP will fail. 
-You must authenticate all requests.
+The client always connects over TLS (`wss://`), and sends your API key when it connects.
 
 ## Accessing the Events API
 
@@ -70,38 +72,35 @@ You can download or clone the Java client from AttackForge public Git repository
 #### Direct download
 * [Zip](https://github.com/AttackForge/afe-ssapi-events-java-client/archive/refs/heads/main.zip)
 
-### Step 2: Install dependancies
-Using a terminal, navigate to the directory when you downloaded the client in Step 1.
+### Step 2: Install dependencies
+Using a terminal, navigate to the directory where you downloaded the client in Step 1.
 
 	$ cd ~/Documents/afe-ssapi-events-java-client
 
-Using Maven, install dependancies and build the Java client as a JAR.
+Using Maven, install dependencies and build the Java client as a JAR.
 
 	$ mvn clean compile assembly:single
 
 ### Step 3: Run client
-Run following command, substituting variables below with your configuration details:
+Run the following command, substituting the variables below with your configuration details:
 
-	$ HOSTNAME="YOUR-AFE-HOSTNAME" EVENTS="YOUR-EVENTS" X_SSAPI_KEY="YOUR-API-KEY" java -jar target/afe-ssapi-events-java-client-1.0.0-jar-with-dependencies.jar
+	$ HOSTNAME="YOUR-AFE-HOSTNAME" EVENTS="YOUR-EVENTS" X_SSAPI_KEY="YOUR-API-KEY" java -jar target/afe-ssapi-events-java-client-2.0.0-jar-with-dependencies.jar
 
 An example is included below for reference:
 
-	$ HOSTNAME="demo.attackforge.com" EVENTS="vulnerability-created,vulnerability-updated" X_SSAPI_KEY="q9ef672kqZIQymCZRuiKMeWbeaXEzBzqRCfGcpWEpoBNU2Bk4UmtktsZVDDgRzlC0BOHH9x0y4EzbBGeSKO9PRskEmHATXHs2sVe7tS98U0DuDFjH0RdPFWUpgZDWgIESy9yNDesm6Xi8C9HsikddyBKsATXat2604dPrr4Ca86J8Y5IkEnqUwYzw3MoSbzHeXZ0DKHqKz6Icv9dtrsnAFzpXg1P423uRllq4LqFjP4J8hAtrWZ9296h3uh9B5Vp" java -jar target/afe-ssapi-events-java-client-1.0.0-jar-with-dependencies.jar
+	$ HOSTNAME="demo.attackforge.com" EVENTS="vulnerability-created,vulnerability-updated" X_SSAPI_KEY="YOUR-API-KEY" java -jar target/afe-ssapi-events-java-client-2.0.0-jar-with-dependencies.jar
 
 If your client is successfully subscribed to the events, you should see similar output in your terminal:
 
-	Subscribed to the following events: [ 'vulnerability-created', 'vulnerability-updated' ]
+	Connecting...success
+	Subscribed to the following events: ["vulnerability-created","vulnerability-updated"]
+
+After a restart there can be several "Subscribed to the following events" lines, because event types with
+different replay positions are subscribed to separately. The client also reconnects every hour, so that
+events resume after your access to them was removed and then restored.
 
 Your client is now working and you will see new events output to the terminal as they are 
 pushed from AttackForge.
-
-You can now work on your integration code to start actioning these events.
-Open ./src/main/java/com/attackforge/App.java with a text editor from your client directory.
-Your code will replace the following section within this file:
-
-    /* ENTER YOUR INTEGRATION CODE HERE */
-    /* method contains the event type e.g. vulnerability-created */
-    /* params contains the event body e.g. JSON object with timestamp & vulnerability details */
 
 ## Configuration
 
@@ -117,7 +116,19 @@ The client is configured with environment variables:
 
 Keep your API key out of source control.
 
-## How events are handled
+## Adding your integration code
+
+You can now work on your integration code to start actioning these events.
+Open ./src/main/java/com/attackforge/App.java with a text editor from your client directory.
+Your code will replace the following section within this file:
+
+    /* ENTER YOUR INTEGRATION CODE HERE */
+    /* method contains the event type e.g. vulnerability-created */
+    /* params contains the event body e.g. JSON object with timestamp & vulnerability details */
+
+After each change, build the JAR again as in [Step 2](#step-2-install-dependencies), then restart the client.
+
+### How events are handled
 
   * Events are handled one at a time, in the order they arrive. After a reconnect or restart, the missed
   events of one type can arrive before those of another, so an update can arrive before the event that created
@@ -135,6 +146,13 @@ Keep your API key out of source control.
   event twice.
   * The client does not limit how long your code can take. While it runs, no other event is handled, and the
   client does not reconnect if the connection drops. Set a timeout on any network call your code makes.
+
+### Running the tests
+
+The tests run the client against a local mock server, so they do not need a tenant or an API key. They
+skip your integration code, so they do not send made-up events to your systems. To run them:
+
+	$ mvn test
 
 ## Missed events
 
@@ -156,10 +174,6 @@ events of each type later than its position, and skips those it remembers handli
 
 ## Troubleshooting
 
-The client reconnects by itself when a connection drops, and also every hour, so that events resume after
-your access to them was removed and then restored. After a restart it can print several "Subscribed to the
-following events" lines, because event types with different replay positions are subscribed to separately.
-
   * **The client exits with "Environment variable ...":** set or correct the variable it names.
   * **"Subscription request ... failed" and "Trying again":** the server refused the subscription because of a
   temporary error, or because you have no access to any event (code `-32001`). The client tries again after
@@ -180,3 +194,7 @@ following events" lines, because event types with different replay positions are
   still handling an event. The client reconnects when your code finishes.
   * **"Too many events are waiting":** events arrive faster than your code handles them. The client handles the
   1000 that wait, then reconnects and receives the rest.
+
+## License
+
+[MIT](LICENSE)

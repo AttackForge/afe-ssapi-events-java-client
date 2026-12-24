@@ -9,7 +9,7 @@ This repository is public: never commit API keys, tenant hostnames or event data
 ```sh
 mvn clean compile assembly:single
 mvn test
-HOSTNAME="<tenant host>" EVENTS="vulnerability-created,vulnerability-updated" X_SSAPI_KEY="<key>" java -jar target/afe-ssapi-events-java-client-1.0.0-jar-with-dependencies.jar
+HOSTNAME="<tenant host>" EVENTS="vulnerability-created,vulnerability-updated" X_SSAPI_KEY="<key>" java -jar target/afe-ssapi-events-java-client-2.0.0-jar-with-dependencies.jar
 ```
 
 Needs Maven and JDK 21 or later. With only a JRE, the build fails with `release version 21 not
