@@ -59,8 +59,13 @@ public class App {
     /* How long a subscribe request can go without an answer before the client connects again */
     private static final int SUBSCRIBE_TIMEOUT = 30000;
 
-    /* How long a connection can go without a heartbeat, which the server sends every 30 seconds */
+    /* How long a connection can go without any data. The server sends a heartbeat every 30 seconds. */
     private static final int HEARTBEAT_TIMEOUT = 31000;
+
+    /* How long after the last heartbeat reply to send another one, without a heartbeat to answer. The server closes a */
+    /* connection that has not replied by the time its next heartbeat is due, but its heartbeats wait behind the */
+    /* events that it sent before them. The client cannot see that they do, so it always sends these. */
+    private static final int EARLY_REPLY_INTERVAL = 10000;
 
     /* Reconnecting restores event types that the server stopped sending while access to them was lost. Subscribing */
     /* again on the same connection would not end a replay under way, whose events would then arrive twice. */
@@ -330,7 +335,10 @@ public class App {
 
         /* A daemon, so that the process ends if the main thread does */
         private final Timer timer = new Timer(true);
-        private TimerTask heartbeatTimeout = null;
+        private TimerTask earlyReply = null;
+
+        /* When data last arrived, also when that was only a part of a message */
+        private volatile long receivedAt = 0;
 
         private volatile WebSocket webSocket = null;
         private CompletableFuture<?> lastSend = CompletableFuture.completedFuture(null);
@@ -357,7 +365,9 @@ public class App {
         @Override
         public void onOpen(WebSocket webSocket) {
             this.webSocket = webSocket;
-            heartbeat();
+            receivedAt = monotonicTime();
+            schedule(HEARTBEAT_TIMEOUT, this::checkHeartbeat);
+            scheduleEarlyReply();
 
             schedule(RECONNECT_INTERVAL, () -> {
                 System.out.println("Reconnecting, to receive event types that access was restored to");
@@ -369,6 +379,7 @@ public class App {
 
         @Override
         public CompletionStage<?> onText(WebSocket webSocket, CharSequence message, boolean last) {
+            receivedAt = monotonicTime();
             text.append(message);
 
             if (last) {
@@ -463,18 +474,40 @@ public class App {
             return task;
         }
 
-        private synchronized void heartbeat() {
-            if (heartbeatTimeout != null) {
-                heartbeatTimeout.cancel();
+        /* Any data shows that the server is there. A heartbeat cannot arrive during a large event, or before the */
+        /* events that the server sent ahead of it, which can take longer than the timeout on a slow link. */
+        private void checkHeartbeat() {
+            long remaining = receivedAt + HEARTBEAT_TIMEOUT - monotonicTime();
+
+            if (remaining > 0) {
+                schedule((int) remaining, this::checkHeartbeat);
+                return;
             }
 
-            heartbeatTimeout = schedule(HEARTBEAT_TIMEOUT, () -> {
-                /* While paused, the client does not read heartbeats either. The replay has the events not read. */
-                System.out.println(paused
-                        ? "Too many events are waiting - reconnecting once they are handled"
-                        : "Heartbeat not received");
-                drop();
-            });
+            /* While paused, the client does not read heartbeats either. The replay has the events not read. */
+            System.out.println(paused
+                    ? "Too many events are waiting - reconnecting once they are handled"
+                    : "Heartbeat not received");
+            drop();
+        }
+
+        private synchronized void replyToHeartbeat(Object id) {
+            JSONObject response = new JSONObject();
+            response.put("jsonrpc", "2.0");
+            response.put("result", ZonedDateTime.now().format(DateTimeFormatter.ISO_OFFSET_DATE_TIME));
+            response.put("id", id);
+
+            send(response);
+            scheduleEarlyReply();
+        }
+
+        /* The server takes a reply with any id. This one answers no heartbeat in particular. */
+        private synchronized void scheduleEarlyReply() {
+            if (earlyReply != null) {
+                earlyReply.cancel();
+            }
+
+            earlyReply = schedule(EARLY_REPLY_INTERVAL, () -> replyToHeartbeat(JSONObject.NULL));
         }
 
         /* One at a time, because the WebSocket refuses a message while it is still sending another */
@@ -504,13 +537,7 @@ public class App {
                     }
                     else if (payload.has("method") && payload.has("id")) {
                         if (payload.getString("method").equals("heartbeat")) {
-                            JSONObject response = new JSONObject();
-                            response.put("jsonrpc", "2.0");
-                            response.put("result", ZonedDateTime.now().format(DateTimeFormatter.ISO_OFFSET_DATE_TIME));
-                            response.put("id", payload.getString("id"));
-
-                            send(response);
-                            heartbeat();
+                            replyToHeartbeat(payload.getString("id"));
                         }
                     }
                     else if (payload.has("id") && (payload.has("result") || payload.has("error"))) {

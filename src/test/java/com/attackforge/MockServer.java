@@ -43,6 +43,7 @@ class MockServer implements AutoCloseable {
     private final Set<Connection> connections = ConcurrentHashMap.newKeySet();
     private final BlockingQueue<Subscription> subscriptions = new LinkedBlockingQueue<>();
     private final BlockingQueue<JSONObject> responses = new LinkedBlockingQueue<>();
+    private final BlockingQueue<JSONObject> earlyReplies = new LinkedBlockingQueue<>();
     private final BlockingQueue<Long> attempts = new LinkedBlockingQueue<>();
     private final Queue<String> refusals = new ConcurrentLinkedQueue<>();
     private volatile boolean refusing = false;
@@ -83,7 +84,17 @@ class MockServer implements AutoCloseable {
     }
 
     JSONObject awaitResponse(int seconds, TestClient client) throws InterruptedException {
-        JSONObject response = responses.poll(seconds, TimeUnit.SECONDS);
+        return awaitResponse(responses, seconds, client);
+    }
+
+    /* Returns the next heartbeat reply that answers no heartbeat */
+    JSONObject awaitEarlyReply(int seconds, TestClient client) throws InterruptedException {
+        return awaitResponse(earlyReplies, seconds, client);
+    }
+
+    private static JSONObject awaitResponse(BlockingQueue<JSONObject> queue, int seconds, TestClient client)
+            throws InterruptedException {
+        JSONObject response = queue.poll(seconds, TimeUnit.SECONDS);
         assertNotNull(response, () -> "the client did not respond within " + seconds + " seconds:\n" + client);
 
         return response;
@@ -132,6 +143,9 @@ class MockServer implements AutoCloseable {
 
                 if (payload.optString("method").equals("subscribe")) {
                     subscriptions.add(new Subscription(connection, payload));
+                }
+                else if (payload.get("id").equals(JSONObject.NULL)) {
+                    earlyReplies.add(payload);
                 }
                 else {
                     responses.add(payload);
@@ -273,6 +287,24 @@ class MockServer implements AutoCloseable {
         }
 
         private synchronized void send(int opcode, byte[] payload) throws IOException {
+            output.write(frame(opcode, payload));
+        }
+
+        /* Sends one frame in parts of about the same size, with a wait before each part after the first */
+        synchronized void sendSlowly(String message, int parts, int millis) throws Exception {
+            byte[] frame = frame(TEXT, message.getBytes(StandardCharsets.UTF_8));
+
+            for (int i = 0; i < parts; i++) {
+                if (i > 0) {
+                    Thread.sleep(millis);
+                }
+
+                int start = frame.length * i / parts;
+                output.write(frame, start, frame.length * (i + 1) / parts - start);
+            }
+        }
+
+        private static byte[] frame(int opcode, byte[] payload) throws IOException {
             ByteArrayOutputStream frame = new ByteArrayOutputStream();
             DataOutputStream data = new DataOutputStream(frame);
             data.writeByte(0x80 | opcode);
@@ -286,7 +318,8 @@ class MockServer implements AutoCloseable {
             }
 
             data.write(payload);
-            output.write(frame.toByteArray());
+
+            return frame.toByteArray();
         }
 
         @Override
@@ -348,11 +381,20 @@ class MockServer implements AutoCloseable {
         }
 
         void sendEvent(String method, JSONObject params) {
-            connection.send(new JSONObject()
+            connection.send(eventMessage(method, params));
+        }
+
+        /* As on a slow link. Returns once the whole event is sent. */
+        void sendEventSlowly(JSONObject params, int parts, int millis) throws Exception {
+            connection.sendSlowly(eventMessage("vulnerability-created", params), parts, millis);
+        }
+
+        private static String eventMessage(String method, JSONObject params) {
+            return new JSONObject()
                     .put("jsonrpc", "2.0")
                     .put("method", method)
                     .put("params", params)
-                    .toString());
+                    .toString();
         }
 
         /* For messages that JSONObject cannot build */
