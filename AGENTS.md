@@ -52,7 +52,9 @@ JSON-RPC 2.0 over a WebSocket to `/api/ss/events`. It recovers in the same way a
   a queue, and connects again once the connection has ended and the queue is empty. Everything about replays
   and failures belongs to it, so needs no lock. The methods of `Connection` run on the threads of the
   WebSocket and of the timer, and must not block: they queue events, answer heartbeats and process answers
-  while `notification()` runs.
+  while `notification()` runs. While 1000 events wait, the client reads nothing more, heartbeats included, so
+  that a long replay does not use up the memory. If that lasts until the heartbeat timeout, the connection
+  drops, and the replay after the reconnect has the events that were not read.
 - **Subscribe:** once connected, the client sends a `subscribe` request with `events` and `from` for each
   different replay position, with the event types that have it. A request refused with `-32603`, `-32000` or
   `-32001` is sent again on the same connection, after 1 second and then twice as long after each further

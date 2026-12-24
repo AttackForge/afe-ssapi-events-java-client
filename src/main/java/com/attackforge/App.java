@@ -48,6 +48,9 @@ public class App {
     /* The most events to remember of each type, apart from those that a replay would include */
     private static final int MAX_HANDLED_EVENTS = 1000;
 
+    /* The client stops reading while this many events wait to be handled, or a long replay could use up the memory */
+    private static final int MAX_WAITING_EVENTS = 1000;
+
     /* How long connecting can take, the handshake included, before the client tries again */
     private static final int CONNECT_TIMEOUT = 30000;
 
@@ -226,7 +229,7 @@ public class App {
 
         Event event;
 
-        while ((event = connection.events.take()) != Connection.END) {
+        while ((event = connection.nextEvent()) != Connection.END) {
             handleEvent(connection, event);
         }
 
@@ -312,6 +315,9 @@ public class App {
         private int unanswered = 0;
         private boolean ended = false;
 
+        /* Whether the next message is still to be asked for */
+        private volatile boolean paused = false;
+
         /* Read by the main thread once the connection has ended */
         private volatile boolean answered = false;
         private volatile long endedAt = 0;
@@ -347,8 +353,25 @@ public class App {
                 text = new StringBuilder();
             }
 
-            webSocket.request(1);
+            paused = true;
+            resume();
             return null;
+        }
+
+        private Event nextEvent() throws InterruptedException {
+            Event event = events.take();
+            resume();
+
+            return event;
+        }
+
+        /* Asks for the next message, unless too many events wait. Not before every subscribe request is answered: */
+        /* no event is handled until then, and an answer can come after the events. */
+        private synchronized void resume() {
+            if (paused && (events.size() < MAX_WAITING_EVENTS || !subscribed.isDone())) {
+                paused = false;
+                webSocket.request(1);
+            }
         }
 
         @Override
@@ -423,7 +446,10 @@ public class App {
             }
 
             heartbeatTimeout = schedule(HEARTBEAT_TIMEOUT, () -> {
-                System.out.println("Heartbeat not received");
+                /* While paused, the client does not read heartbeats either. The replay has the events not read. */
+                System.out.println(paused
+                        ? "Too many events are waiting - reconnecting once they are handled"
+                        : "Heartbeat not received");
                 drop();
             });
         }

@@ -178,3 +178,5 @@ following events" lines, because event types with different replay positions are
   further failure, up to 1 minute. Check `HOSTNAME`, `PORT` and your network access to the tenant.
   * **"Waiting for notification() to finish before reconnecting":** the connection ended while your code was
   still handling an event. The client reconnects when your code finishes.
+  * **"Too many events are waiting":** events arrive faster than your code handles them. The client handles the
+  1000 that wait, then reconnects and receives the rest.
