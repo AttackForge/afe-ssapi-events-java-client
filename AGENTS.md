@@ -60,8 +60,7 @@ client speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
 - `notification()` runs on the thread that delivers WebSocket messages. Slow work in it blocks
   heartbeat replies. When it runs past the heartbeat timeout the connection is dropped, and the next
   one waits for it to return, so a handler that never returns stops the client. An exception it throws drops the connection and reconnects, and the event is
-  replayed. A `JSONException` is instead reported as `error parsing message`: the connection stays
-  open, and the next event's timestamp skips the failed one.
+  replayed.
 - `WebSocket` allows only one text send at a time. Sending from integration code needs to be
   coordinated with the existing sends.
 - The client verifies the server's certificate. The commented-out block in `connect()` that uses
