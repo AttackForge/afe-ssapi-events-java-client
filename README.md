@@ -34,7 +34,7 @@ In order to access the Self-Service Events API, you must meet the following cond
 
   * You must have a valid Self-Service API key;
   * You must be provided with access to Events by the Administrators;
-  * You must have OpenJDK 11 installed;
+  * You must have OpenJDK 21 or later installed (the JDK, not only the JRE);
   * You must have Maven installed; and
   * You must have Network access to your AttackForge Enterprise tenant.
 
