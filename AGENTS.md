@@ -37,8 +37,8 @@ connection uses `java.net.http.WebSocket` from the JDK, and `org.json` is the on
 client speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
 
 - **Subscribe:** once connected, the client sends a `subscribe` request with `events` and `from`. If
-  no response arrives within 5 seconds, on the first connection or a later one, or the server rejects the
-  subscription, it exits with code 1.
+  no response arrives within 5 seconds, on the first connection or a later one, or the server
+  rejects the subscription, it exits with code 1.
 - **Events:** messages with a `method` and no `id` are events, and go to `notification(method, params)`.
 - **Heartbeat:** the server sends `heartbeat` requests, which the client must answer. After 31
   seconds without one, the client closes the connection and connects again.
@@ -47,11 +47,11 @@ client speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   timeouts, so nothing may block its thread.
 - **Replay:** each event's `params.timestamp` is written to `.replay_timestamp` in the working
   directory, and is sent as `from` on the next subscribe. Only a 24-character timestamp
-  (`2024-01-01T00:00:00.000Z`) is accepted when it is read back; otherwise replay starts from
-  the time the client started. It
-  is stored after `notification()` returns, so an event whose handling is cut short is sent again on
-  the next subscribe, and a handler can see the same event more than once. If the client
-  restarts before a first timestamp is stored, events from before the restart are not replayed.
+  (`2024-01-01T00:00:00.000Z`) is accepted when it is read back; otherwise replay starts from the
+  time the client started. It is stored after `notification()` returns, so an event whose handling
+  is cut short is sent again on the next subscribe, and a handler can see the same event more than
+  once. If the client restarts before a first timestamp is stored, events from before the restart
+  are not replayed.
 
 ## Conventions
 
@@ -59,8 +59,8 @@ client speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   customers to look for them.
 - `notification()` runs on the thread that delivers WebSocket messages. Slow work in it blocks
   heartbeat replies. When it runs past the heartbeat timeout the connection is dropped, and the next
-  one waits for it to return, so a handler that never returns stops the client. An exception it throws drops the connection and reconnects, and the event is
-  replayed.
+  one waits for it to return, so a handler that never returns stops the client. An exception it
+  throws drops the connection and reconnects, and the event is replayed.
 - `WebSocket` allows only one text send at a time. Sending from integration code needs to be
   coordinated with the existing sends.
 - The client verifies the server's certificate. The commented-out block in `connect()` that uses
