@@ -21,14 +21,14 @@ certificate into a trust store with `keytool` and pass it with `-Djavax.net.ssl.
 
 ## Tests
 
-`mvn test` takes about 45 seconds, since some tests wait out the 31 second heartbeat timeout. Each test
-in `AppTest` runs the client as a separate process against its own `MockServer`, over TLS with a
-certificate made for the run.
+`mvn test` takes about 30 seconds. Each test in `AppTest` runs the client as a separate process against
+its own `MockServer`, over TLS with a certificate made for the run.
 
 The client under test is a copy of `App.java`, compiled with `TestHandler` called at the start of
 `notification()`. Integration code there is skipped, so the tests never send mock events to a real
 system. The copy is made by matching the declaration of `notification()`: when changing it, change
-`NOTIFICATION` in `TestClient` too.
+`NOTIFICATION` in `TestClient` too. The copy also reads each `private static final int` of `App` from a
+system property, so that a test can shorten a timeout: keep those constants plain numbers.
 
 ## Configuration
 
@@ -40,41 +40,67 @@ All configuration is through environment variables:
 | `EVENTS` | yes | Comma-separated event types to subscribe to |
 | `X_SSAPI_KEY` | yes | API key, sent as the `X-SSAPI-KEY` header |
 | `PORT` | no | Defaults to 443 |
-| `FROM` | no | ISO 8601 timestamp to replay events from. Used only when `.replay_timestamp` cannot be opened. |
+| `FROM` | no | ISO 8601 timestamp to replay events from. Used as the client starts, for each event type without a valid position in `.replay_timestamp`. The client exits when it cannot be read. |
 
 ## How it works
 
-The logic is in `App.java`; the other classes hold message data, and `PendingRequest` is unused. The
-connection uses `java.net.http.WebSocket` from the JDK, and `org.json` is the client's only dependency. The
-client speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
+The logic is in `App.java`; `PendingRequest` holds the data of a subscribe request. The connection uses
+`java.net.http.WebSocket` from the JDK, and `org.json` is the client's only dependency. The client speaks
+JSON-RPC 2.0 over a WebSocket to `/api/ss/events`. It recovers in the same way as the NodeJS client.
 
-- **Subscribe:** once connected, the client sends a `subscribe` request with `events` and `from`. If
-  no response arrives within 5 seconds, on the first connection or a later one, or the server
-  rejects the subscription, it exits with code 1.
+- **Threads:** the main thread connects, subscribes, handles the events of the connection one at a time from
+  a queue, and connects again once the connection has ended and the queue is empty. Everything about replays
+  and failures belongs to it, so needs no lock. The methods of `Connection` run on the threads of the
+  WebSocket and of the timer, and must not block: they queue events, answer heartbeats and process answers
+  while `notification()` runs.
+- **Subscribe:** once connected, the client sends a `subscribe` request with `events` and `from` for each
+  different replay position, with the event types that have it. A request refused with `-32603`, `-32000` or
+  `-32001` is sent again on the same connection, after 1 second and then twice as long after each further
+  refusal, up to 1 minute. Without an answer in 30 seconds, the client drops the connection and reconnects.
+  Any other error means that the request itself is wrong, so the client exits with code 1. It handles no
+  event before every request is answered, and a refusal counts as an answer.
+- **Order of the requests:** the server sends the replay of the first request by itself, then those of the
+  others merged in the order of their timestamps. The type of an event that `notification()` failed to handle
+  twice gets a request of its own at the end until the event succeeds, because it can depend on one of another
+  type. After each further failure, another of the other requests goes first. One failure can be temporary,
+  and does not change the order.
 - **Events:** messages with a `method` and no `id` are events, and go to `notification(method, params)`.
-- **Heartbeat:** the server sends `heartbeat` requests, which the client must answer. After 31
-  seconds without one, the client closes the connection and connects again.
-- **Reconnect:** `main()` calls `connect()` in a loop. `connect()` blocks until its connection ends,
-  and the next attempt follows after 1 second. The shared `timer` runs the 5 second and 31 second
-  timeouts, so nothing may block its thread.
-- **Replay:** once `notification()` returns, the event's `params.timestamp` is kept in memory and
-  written to `.replay_timestamp` in the working directory. It is sent as `from` on the next
-  subscribe, so an event whose handling is cut short is sent again, and a handler can see the same
-  event more than once. The file is read only until a first event is handled. Only a 24-character
-  timestamp (`2024-01-01T00:00:00.000Z`) is stored, or accepted when it is read back; with none,
-  replay starts from the time the client started. If the client restarts before a first timestamp is
-  stored, events from before the restart are not replayed.
+- **Heartbeat:** the server sends `heartbeat` requests, which the client must answer. After 31 seconds
+  without one, the client drops the connection and connects again.
+- **Reconnect:** a new connection follows 1 second after one ends. The wait doubles, up to 1 minute, with each
+  connection in a row that fails, takes more than 30 seconds to open, or ends before every subscribe request
+  is answered. After a `401` it is 5 minutes, because the server also sends that when it could not read the
+  key. After a `403` or close code `1008` the client exits with code 1, once it has handled the events it
+  received. After `notification()` throws, the wait doubles with each further failure of the same event. The
+  client also reconnects every hour, because the server stops sending an event type when access to it is
+  lost, and does not start again by itself. Subscribing again on the open connection would not end a replay
+  under way.
+- **Replay:** each event type has a replay position of its own. The server replays only events later than
+  `from`, and can publish an event after another with a later timestamp. So once `notification()` returns, the
+  position becomes ten minutes before the event's `params.timestamp`, or before the present time if that is
+  earlier, unless that would move it back. An event that is not later than the position moves it to 1 ms
+  before that event until it is handled. When it is the first of its type, the position moves to ten minutes
+  before it, but not to before `FROM` unless the event itself is earlier, and goes on from there. The client
+  skips the events it remembers, which are the last 1000 of the type and any later than the position. It
+  recognises them by a hash of the method and the whole of `params`. That is deliberate: matching on the
+  timestamp and record ID instead could drop one of two changes to a record in the same millisecond.
+- **Stored position:** `.replay_timestamp` in the working directory holds a line with the position and name of
+  each event type, then one with the time, hash and type of each remembered event later than its position. It
+  is read only when the client starts. A file with one timestamp, as earlier versions wrote, applies to every
+  event type. A position later than the present time is limited to it, unless the file has a remembered event
+  of the type: the clock of the client is then behind. The file is overwritten in place, never emptied first,
+  so a failed write keeps the positions it holds. An event type with no stored position starts from `FROM`,
+  or else ten minutes before the client starts, which is stored when the first event arrives.
 
 ## Conventions
 
 - Keep the `ENTER YOUR INTEGRATION CODE HERE` comments in `notification()`. The README tells
   customers to look for them.
-- `notification()` runs on the thread that delivers WebSocket messages. Slow work in it blocks
-  heartbeat replies. When it runs past the heartbeat timeout the connection is dropped, and the next
-  one waits for it to return, so a handler that never returns stops the client. An exception it
-  throws drops the connection and reconnects, and the event is replayed.
-- `WebSocket` allows only one text send at a time. Sending from integration code needs to be
-  coordinated with the existing sends.
+- `notification()` runs on the main thread. A handler that never returns stops the client, because the next
+  connection waits for it. An exception it throws drops the connection, and the event is replayed after the
+  reconnect.
+- `WebSocket` allows only one text send at a time. Send through `Connection.send()`, which waits for the
+  previous one.
 - The client verifies the server's certificate. The commented-out block in `connect()` that uses
   `getVeryTrustingSSLContext()` is an opt-in for customers: keep it commented out.
 - Avoid adding dependencies. Those the tests need have `test` scope, which keeps them out of the JAR.
