@@ -59,7 +59,7 @@ public class App {
     /* How long a subscribe request can go without an answer before the client connects again */
     private static final int SUBSCRIBE_TIMEOUT = 30000;
 
-    /* How long a connection can go without any data. The server sends a heartbeat every 30 seconds. */
+    /* How long a connection can go without any data. The server sends a heartbeat every 25 seconds by default. */
     private static final int HEARTBEAT_TIMEOUT = 31000;
 
     /* How long after the last heartbeat reply to send another one, without a heartbeat to answer. The server closes a */
@@ -75,7 +75,8 @@ public class App {
     private static final int RECONNECT_DELAY = 1000;
     private static final int MAX_RECONNECT_DELAY = 60000;
 
-    /* How long to wait after a 401, which the server also answers when it could not read the API key */
+    /* How long to wait after a 401. The server refused the API key, but can accept it again, for example once its */
+    /* owner is active again. Older servers also answer 401 when they could not read the key. */
     private static final int UNAUTHORIZED_DELAY = 300000;
 
     /* Errors that can pass: an internal error, a server error, and no access to any event. Others mean that the */
