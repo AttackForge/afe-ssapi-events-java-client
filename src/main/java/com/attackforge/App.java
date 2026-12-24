@@ -321,6 +321,11 @@ public class App {
     }
 
     private static void storeReplayTimestamp(String timestamp) {
+        if (timestamp.length() != 24) {
+            System.out.format("Timestamp not stored, unexpected format: %s%n", timestamp);
+            return;
+        }
+
         try (BufferedWriter writer = new BufferedWriter(new FileWriter(".replay_timestamp"))) {
             writer.write(timestamp, 0, 24);
         }
