@@ -56,7 +56,6 @@ client speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
 - A rejected subscription is meant to end the process, but the message it prints lacks a format
   argument. The exception that causes makes the client reconnect every second instead, without
   closing the old connection.
-- An empty `.replay_timestamp` makes every subscribe fail in the same way. Delete the file to recover.
 
 Remove an entry here when fixing it.
 

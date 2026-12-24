@@ -210,7 +210,7 @@ public class App {
         try (BufferedReader reader = new BufferedReader(new FileReader(".replay_timestamp"))) {
             String input = reader.readLine();
 
-            if (input.length() == 24) {
+            if (input != null && input.length() == 24) {
                timestamp = input;
                System.out.format("Loaded replay timestamp from storage: %s%n", timestamp);
             }
