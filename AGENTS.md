@@ -37,7 +37,8 @@ connection uses `java.net.http.WebSocket` from the JDK, and `org.json` is the on
 client speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
 
 - **Subscribe:** once connected, the client sends a `subscribe` request with `events` and `from`. If
-  no response arrives within 5 seconds, on the first connection or a later one, it exits with code 1.
+  no response arrives within 5 seconds, on the first connection or a later one, or the server rejects the
+  subscription, it exits with code 1.
 - **Events:** messages with a `method` and no `id` are events, and go to `notification(method, params)`.
 - **Heartbeat:** the server sends `heartbeat` requests, which the client must answer. After 31
   seconds without one, the client closes the connection and connects again.
@@ -50,14 +51,6 @@ client speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   is stored after `notification()` returns, so an event whose handling is cut short is sent again on
   the next subscribe, and a handler can see the same event more than once. Until a first timestamp
   is stored there is nothing to replay from.
-
-## Known problems
-
-- A rejected subscription is meant to end the process, but the message it prints lacks a format
-  argument. The exception that causes makes the client reconnect every second instead, without
-  closing the old connection.
-
-Remove an entry here when fixing it.
 
 ## Conventions
 
