@@ -233,6 +233,19 @@ class AppTest {
         assertEquals(FIRST, Files.readString(replayTimestamp()));
     }
 
+    @Test
+    void staysConnectedAfterAMessageNestedTooDeeplyToParse() throws Exception {
+        Subscription subscription = accept(startClient());
+
+        subscription.sendText("{\"jsonrpc\":\"2.0\",\"method\":\"vulnerability-created\",\"params\":{\"nested\":"
+                + "[".repeat(30000) + "]".repeat(30000) + "}}");
+        client.awaitOutput("error parsing message", SOON);
+
+        subscription.sendEvent(event(FIRST));
+        client.awaitOutput("handled vulnerability-created " + FIRST, SOON);
+        server.assertStaysAtOneConnection(client);
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"throw", "throw-json"})
     void replaysAnEventWhoseHandlerThrows(String action) throws Exception {
