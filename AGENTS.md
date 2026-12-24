@@ -78,7 +78,6 @@ client speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
 - The client verifies the server's certificate. The commented-out block in `connect()` that uses
   `getVeryTrustingSSLContext()` is an opt-in for customers: keep it commented out.
 - Avoid adding dependencies. Those the tests need have `test` scope, which keeps them out of the JAR.
-- `.replay_timestamp` is runtime state and is not git-ignored. Do not commit it. Deleting it changes
-  where replay starts.
+- `.replay_timestamp` is runtime state and is git-ignored. Deleting it changes where replay starts.
 - The version in `pom.xml` is part of the JAR's file name, which `README.md` and this file repeat.
 - When changing configuration, the Java version or setup steps, update `README.md` too.
