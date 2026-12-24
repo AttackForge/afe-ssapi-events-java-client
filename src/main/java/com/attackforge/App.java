@@ -37,8 +37,12 @@ public class App {
         /* params contains the event body e.g. JSON object with timestamp & vulnerability details */
     }
 
-    public static void main(String[] args) {
-        connect();
+    public static void main(String[] args) throws InterruptedException {
+        /* connect() returns when the connection has ended, so there is only ever one connection */
+        while (true) {
+            connect();
+            Thread.sleep(1000);
+        }
     }
 
     private static void connect() {
@@ -63,19 +67,15 @@ public class App {
             port = System.getenv("PORT");
         }
 
+        CompletableFuture<Void> closed = new CompletableFuture<>();
+
         WebSocket.Listener listener = new WebSocket.Listener() {
             private StringBuilder text = new StringBuilder();
 
             @Override
             public CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason) {
                 System.out.println("Connection closed");
-
-                timer.schedule(new TimerTask() {
-                    @Override
-                    public void run() {
-                        connect();
-                    }
-                }, 1000);
+                closed.complete(null);
 
                 return null;
             }
@@ -83,13 +83,7 @@ public class App {
             @Override
             public void onError(WebSocket webSocket, Throwable error) {
                 System.out.println(error.getMessage());
-
-                timer.schedule(new TimerTask() {
-                    @Override
-                    public void run() {
-                        connect();
-                    }
-                }, 1000);
+                closed.complete(null);
             }
 
             @Override
@@ -99,7 +93,7 @@ public class App {
                 text.append(message);
 
                 if (last) {
-                    processCompleteTextMessage(webSocket, text);
+                    processCompleteTextMessage(webSocket, closed, text);
                     text = new StringBuilder();
                 }
 
@@ -136,19 +130,16 @@ public class App {
 
             System.out.println("success");
 
-            heartbeat(ws);
-            subscribe(ws);
+            heartbeat(ws, closed);
+            subscribe(ws, closed);
+            closed.get();
         }
         catch (Exception e) {
             System.out.println("failed");
             System.out.println(e.getMessage());
-
-            timer.schedule(new TimerTask() {
-                @Override
-                public void run() {
-                    connect();
-                }
-            }, 1000);
+        }
+        finally {
+            cancelHeartbeat();
         }
     }
 
@@ -180,24 +171,25 @@ public class App {
         }
     }
 
-    private static void heartbeat(WebSocket webSocket) {
+    private static synchronized void cancelHeartbeat() {
         if (heartbeatTimerTask != null) {
             heartbeatTimerTask.cancel();
         }
+    }
+
+    private static synchronized void heartbeat(WebSocket webSocket, CompletableFuture<Void> closed) {
+        cancelHeartbeat();
 
         heartbeatTimerTask = new TimerTask() {
             @Override
             public void run() {
                 System.out.println("Heartbeat not received");
 
-                try {
-                    webSocket.sendClose(WebSocket.NORMAL_CLOSURE, "").join();
-                    webSocket.abort();
-                }
-                catch (Exception e) {
-                }
+                /* Do not wait for the close to be sent: the other timeouts need this thread */
+                webSocket.sendClose(WebSocket.NORMAL_CLOSURE, "")
+                        .whenComplete((result, error) -> webSocket.abort());
 
-                connect();
+                closed.complete(null);
             }
         };
 
@@ -228,7 +220,7 @@ public class App {
         return timestamp;
     }
 
-    private static void processCompleteTextMessage(WebSocket webSocket, StringBuilder text) {
+    private static void processCompleteTextMessage(WebSocket webSocket, CompletableFuture<Void> closed, StringBuilder text) {
         try {
             JSONObject payload = new JSONObject(text.toString());
 
@@ -252,7 +244,7 @@ public class App {
 
                         webSocket.sendText(response.toString(), true);
 
-                        heartbeat(webSocket);
+                        heartbeat(webSocket, closed);
                     }
                 }
                 else if (payload.has("result") && payload.has("id")) {
@@ -291,7 +283,7 @@ public class App {
         }
     }
 
-    private static void subscribe(WebSocket webSocket) throws ExecutionException, InterruptedException {
+    private static void subscribe(WebSocket webSocket, CompletableFuture<Void> closed) throws ExecutionException, InterruptedException {
         List<String> events = Arrays.stream(System.getenv("EVENTS").split(",")).map(element -> element.trim()).collect(Collectors.toList());
 
         JSONObject params = new JSONObject();
@@ -322,8 +314,9 @@ public class App {
 
         webSocket.sendText(request.toString(), true);
 
-        CompletableFuture<?> combinedFuture = CompletableFuture.anyOf(responseFuture, timeoutFuture);
+        CompletableFuture<?> combinedFuture = CompletableFuture.anyOf(responseFuture, timeoutFuture, closed);
         combinedFuture.get();
+        timeout.cancel();
 
         if (responseFuture.isDone()) {
             JsonRpcResponse response = responseFuture.get();
@@ -346,8 +339,9 @@ public class App {
                 pendingRequests.remove(requestId);
                 System.exit(1);
             }
-
-
+        }
+        else if (closed.isDone()) {
+            pendingRequests.remove(requestId);
         }
         else if (timeoutFuture.isDone()) {
             System.out.format("Subscription request %s timed out - exiting%n", requestId);

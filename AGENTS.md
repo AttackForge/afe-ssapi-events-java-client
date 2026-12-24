@@ -37,11 +37,13 @@ connection uses `java.net.http.WebSocket` from the JDK, and `org.json` is the on
 client speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
 
 - **Subscribe:** once connected, the client sends a `subscribe` request with `events` and `from`. If
-  the first connection gets no response within 5 seconds, it exits with code 1.
+  no response arrives within 5 seconds, on the first connection or a later one, it exits with code 1.
 - **Events:** messages with a `method` and no `id` are events, and go to `notification(method, params)`.
 - **Heartbeat:** the server sends `heartbeat` requests, which the client must answer. After 31
   seconds without one, the client closes the connection and connects again.
-- **Reconnect:** a failed attempt or a dropped connection triggers a new connection after 1 second.
+- **Reconnect:** `main()` calls `connect()` in a loop. `connect()` blocks until its connection ends,
+  and the next attempt follows after 1 second. The shared `timer` runs the 5 second and 31 second
+  timeouts, so nothing may block its thread.
 - **Replay:** each event's `params.timestamp` is written to `.replay_timestamp` in the working
   directory, and is sent as `from` on the next subscribe. Only a 24-character timestamp
   (`2024-01-01T00:00:00.000Z`) is accepted when it is read back; otherwise replay starts from now. It
@@ -51,9 +53,6 @@ client speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
 
 ## Known problems
 
-- Reconnects run on the shared `timer` thread, and `subscribe()` blocks it while it waits. The 5
-  second and 31 second timeouts need that same thread, so a reconnect that gets no answer to its
-  subscription hangs.
 - A rejected subscription is meant to end the process, but the message it prints lacks a format
   argument. The exception that causes makes the client reconnect every second instead, without
   closing the old connection.
