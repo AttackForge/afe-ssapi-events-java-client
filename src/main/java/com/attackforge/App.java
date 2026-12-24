@@ -22,6 +22,7 @@ import javax.net.ssl.X509TrustManager;
 public class App {
     private static Timer timer = new Timer();
     private static TimerTask heartbeatTimerTask = null;
+    private static final String startTimestamp = ZonedDateTime.now().format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
     private static final Object handlingLock = new Object();
     private static Map<String, CompletableFuture<JsonRpcResponse>> pendingRequests = new HashMap<>();
 
@@ -217,7 +218,7 @@ public class App {
     }
 
     private static String loadReplayTimestamp() {
-        String timestamp = ZonedDateTime.now().format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+        String timestamp = startTimestamp;
 
         try (BufferedReader reader = new BufferedReader(new FileReader(".replay_timestamp"))) {
             String input = reader.readLine();

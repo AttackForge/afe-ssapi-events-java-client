@@ -47,10 +47,11 @@ client speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   timeouts, so nothing may block its thread.
 - **Replay:** each event's `params.timestamp` is written to `.replay_timestamp` in the working
   directory, and is sent as `from` on the next subscribe. Only a 24-character timestamp
-  (`2024-01-01T00:00:00.000Z`) is accepted when it is read back; otherwise replay starts from now. It
+  (`2024-01-01T00:00:00.000Z`) is accepted when it is read back; otherwise replay starts from
+  the time the client started. It
   is stored after `notification()` returns, so an event whose handling is cut short is sent again on
-  the next subscribe, and a handler can see the same event more than once. Until a first timestamp
-  is stored there is nothing to replay from.
+  the next subscribe, and a handler can see the same event more than once. If the client
+  restarts before a first timestamp is stored, events from before the restart are not replayed.
 
 ## Conventions
 
