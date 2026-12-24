@@ -59,6 +59,8 @@ JSON-RPC 2.0 over a WebSocket to `/api/ss/events`. It recovers in the same way a
   different replay position, with the event types that have it. A request refused with `-32603`, `-32000` or
   `-32001` is sent again on the same connection, after 1 second and then twice as long after each further
   refusal, up to 1 minute. Without an answer in 30 seconds, the client drops the connection and reconnects.
+  The time starts again whenever an event, or a part of one, arrives, because the answer waits behind the
+  events that the server sent before it. Heartbeats do not count, so an answer that never comes is noticed.
   Any other error means that the request itself is wrong, so the client exits with code 1. It handles no
   event before every request is answered, and a refusal counts as an answer.
 - **Order of the requests:** the server sends the replay of the first request by itself, then those of the

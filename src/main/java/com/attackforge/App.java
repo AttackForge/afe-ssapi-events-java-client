@@ -56,7 +56,8 @@ public class App {
     /* How long connecting can take, the handshake included, before the client tries again */
     private static final int CONNECT_TIMEOUT = 30000;
 
-    /* How long a subscribe request can go without an answer before the client connects again */
+    /* How long a subscribe request can go without an answer before the client connects again. Counts from when an */
+    /* event, or a part of one, last arrived if that is later. */
     private static final int SUBSCRIBE_TIMEOUT = 30000;
 
     /* How long a connection can go without any data. The server sends a heartbeat every 25 seconds by default. */
@@ -341,6 +342,9 @@ public class App {
         /* When data last arrived, also when that was only a part of a message */
         private volatile long receivedAt = 0;
 
+        /* When an event, or a part of one, last arrived */
+        private volatile long eventReceivedAt = Long.MIN_VALUE;
+
         private volatile WebSocket webSocket = null;
         private CompletableFuture<?> lastSend = CompletableFuture.completedFuture(null);
         private StringBuilder text = new StringBuilder();
@@ -386,6 +390,10 @@ public class App {
             if (last) {
                 processCompleteTextMessage(text.toString());
                 text = new StringBuilder();
+            }
+            else {
+                /* Only an event is large enough to arrive in parts */
+                eventReceivedAt = receivedAt;
             }
 
             paused = true;
@@ -523,6 +531,8 @@ public class App {
         }
 
         private synchronized void queueEvent(Event event) {
+            eventReceivedAt = receivedAt;
+
             if (!ended) {
                 events.add(event);
             }
@@ -572,13 +582,32 @@ public class App {
             request.put("id", requestId);
 
             /* The server answers without waiting for a replay to end, so a long one does not use up this time */
-            pendingRequest.timeout = schedule(SUBSCRIBE_TIMEOUT, () -> {
-                System.out.format("Subscription request %s timed out - reconnecting%n", requestId);
-                drop();
-            });
+            long sentAt = monotonicTime();
+            pendingRequest.timeout = schedule(SUBSCRIBE_TIMEOUT, () -> checkSubscription(requestId, sentAt));
 
             pendingRequests.put(requestId, pendingRequest);
             send(request);
+        }
+
+        /* The answer waits behind the events that the server sent before it, which can take longer than the timeout */
+        /* on a slow link. Heartbeats do not count, or a request that the server never answers would go unnoticed. */
+        private synchronized void checkSubscription(String requestId, long sentAt) {
+            PendingRequest pendingRequest = pendingRequests.get(requestId);
+
+            /* The answer can arrive just as the time runs out */
+            if (pendingRequest == null) {
+                return;
+            }
+
+            long remaining = Math.max(sentAt, eventReceivedAt) + SUBSCRIBE_TIMEOUT - monotonicTime();
+
+            if (remaining > 0) {
+                pendingRequest.timeout = schedule((int) remaining, () -> checkSubscription(requestId, sentAt));
+                return;
+            }
+
+            System.out.format("Subscription request %s timed out - reconnecting%n", requestId);
+            drop();
         }
 
         private synchronized void processAnswer(JSONObject answer) {
