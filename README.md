@@ -109,3 +109,7 @@ receiving the same event more than once.
 
 An event is sent again for as long as your code throws an exception for it, and later events wait until
 it succeeds. Catch the errors that a retry will not fix.
+
+The client reconnects by itself when a connection drops. It exits with code 1 if its subscription is
+rejected or not answered within 5 seconds, also after a reconnect, so run it under something that
+restarts it.
