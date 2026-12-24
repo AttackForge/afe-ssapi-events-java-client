@@ -204,6 +204,19 @@ class AppTest {
     }
 
     @Test
+    void readsFromWithoutATimeZoneAsLocalTime() throws Exception {
+        assertEquals(FIRST, startClient(Map.of("FROM", "2024-01-01T10:00:00", "TZ", "Australia/Brisbane")).from);
+    }
+
+    @Test
+    void limitsFromToThePresentTime() throws Exception {
+        String future = format(Instant.now().plus(Duration.ofDays(1)));
+
+        Instant from = Instant.parse(startClient(Map.of("FROM", future)).from);
+        assertFalse(from.isAfter(Instant.now()), from + " is later than the present time");
+    }
+
+    @Test
     void exitsWhenFromCannotBeRead() throws Exception {
         launch(Map.of("FROM", "yesterday"), Map.of());
 
