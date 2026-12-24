@@ -224,7 +224,7 @@ public class App {
             //        .buildAsync(new URI(String.format("wss://%s:%s/api/ss/events", System.getenv("HOSTNAME"), port)), connection)
             //        .get();
 
-            /* Comment out the following to perform full certification validation */
+            /* The following verifies the certificate of the server. Comment it out only when using the block above instead */
             HttpClient.newHttpClient()
                     .newWebSocketBuilder()
                     .connectTimeout(Duration.ofMillis(CONNECT_TIMEOUT))
