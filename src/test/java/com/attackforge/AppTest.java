@@ -398,6 +398,33 @@ class AppTest {
     }
 
     @Test
+    void stopsReadingWhileTooManyEventsWait() throws Exception {
+        Subscription subscription = accept(startClient(ONE_TYPE, Map.of("MAX_WAITING_EVENTS", 2)));
+        subscription.sendEvent(event(SECOND, "slow").put("action", "sleep").put("millis", 4000));
+        client.awaitOutput("handling vulnerability-created slow", SOON);
+        long started = System.nanoTime();
+        List.of("1", "2", "3", "4").forEach(subscription::sendNamed);
+        subscription.sendHeartbeat("heartbeat-1");
+
+        /* Comes after the events, so it is answered only once they are read */
+        server.awaitResponse(SOON, client);
+        assertSeconds(2.5, SOON, started, System.nanoTime());
+        client.awaitOutput("handled vulnerability-created 4", SOON);
+        assertEquals(List.of("slow", "1", "2", "3", "4"), client.after("handled vulnerability-created "));
+    }
+
+    @Test
+    void readsAnAnswerThatComesAfterTooManyEvents() throws Exception {
+        store(SECOND + " " + CREATED, THIRD + " " + UPDATED);
+        Subscription first = accept(startClient(Map.of(), Map.of("MAX_WAITING_EVENTS", 1)));
+        Subscription second = awaitSubscription(SOON);
+        List.of("1", "2", "3").forEach(name -> first.sendEvent(event(FOURTH, name)));
+        second.accept();
+
+        client.awaitOutput("handled vulnerability-created 3", SOON);
+    }
+
+    @Test
     void handlesNoEventBeforeEveryRequestIsAnswered() throws Exception {
         store(SECOND + " " + CREATED, THIRD + " " + UPDATED);
         Subscription first = accept(startClient(Map.of()));
