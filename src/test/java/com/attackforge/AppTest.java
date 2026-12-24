@@ -220,6 +220,20 @@ class AppTest {
     }
 
     @Test
+    void exitsWithoutPrintingAKeyThatCannotBeSent() throws Exception {
+        launch(Map.of("X_SSAPI_KEY", "secret\nkey"), Map.of());
+
+        client.assertExits(STARTED);
+        assertEquals(1, client.count("X_SSAPI_KEY is not a valid API key"));
+        assertEquals(0, client.count("secret"));
+    }
+
+    @Test
+    void ignoresSpaceAroundTheKey() throws Exception {
+        accept(startClient(Map.of("X_SSAPI_KEY", MockServer.API_KEY + "\n")));
+    }
+
+    @Test
     void replaysEachTypeFromItsOwnPosition() throws Exception {
         Subscription subscription = accept(startClient(Map.of("FROM", FIRST)));
         subscription.sendEvent(event(SECOND));
